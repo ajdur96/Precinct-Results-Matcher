@@ -198,7 +198,15 @@ class MatchPrecincts:
         )
         p_refresh.value = False
 
-        return [p_tbl, p_shp, p_elec, p_refresh]
+        p_prior = arcpy.Parameter(
+            displayName="Previous matched precincts (optional)",
+            name="prior_features",
+            datatype="GPFeatureLayer",
+            parameterType="Optional",
+            direction="Input",
+        )
+
+        return [p_tbl, p_shp, p_elec, p_refresh, p_prior]
 
     def isLicensed(self):
         return True
@@ -210,6 +218,7 @@ class MatchPrecincts:
         features_input = parameters[1].valueAsText
         election = parameters[2].valueAsText.upper().strip()
         refresh = bool(parameters[3].value)
+        prior_input = parameters[4].valueAsText if parameters[4].value else None
 
         # --- Read input table ---
         arcpy.AddMessage(f"Reading input table: {table_input}")
@@ -544,6 +553,15 @@ class MatchPrecincts:
                         vals.append(0)
                 cur.insertRow(vals)
 
+        # --- Prior-election hints (optional) ---
+        if prior_input:
+            try:
+                self._apply_prior_hints(work_fc, work_tbl, prior_input)
+            except Exception as e:
+                arcpy.AddWarning(
+                    f"Prior-election hinting failed: {e}. Continuing without hints."
+                )
+
         # --- Build deliverable + report ---
         self._build_joined_and_report(
             work_fc, work_tbl, joined_fc, report_path, result_cols
@@ -602,6 +620,139 @@ class MatchPrecincts:
             work_fc, work_tbl, joined_fc, report_path, result_cols
         )
 
+    # ---------- Prior-election hints ----------
+
+    def _apply_prior_hints(self, work_fc, work_tbl, prior_input):
+        """Tag each current polygon with the PNAME / PR / normalized key of the
+        prior-election polygon it most overlaps, and tag each result row with
+        the current polygon-OIDs whose prior hint matches that result's
+        MATCH_KEY. Advisory only -- does not change auto-match assignments."""
+        arcpy.AddMessage(f"Applying hints from prior election: {prior_input}")
+
+        existing = {f.name for f in arcpy.ListFields(work_fc)}
+        hint_fields = []
+        for name, length in (
+            ("PRIOR_PNAME", 100),
+            ("PRIOR_PR", 30),
+            ("PRIOR_KEY", MATCH_KEY_LEN),
+        ):
+            if name not in existing:
+                hint_fields.append([name, "TEXT", None, length])
+        if hint_fields:
+            arcpy.management.AddFields(work_fc, hint_fields)
+
+        prior_fields_present = {f.name for f in arcpy.ListFields(prior_input)}
+        if "PNAME" not in prior_fields_present and "PR" not in prior_fields_present:
+            raise RuntimeError(
+                "Previous shapefile has neither PNAME nor PR field; cannot "
+                "build hints."
+            )
+
+        # Spatial join current -> prior with LARGEST_OVERLAP
+        sj_fc = os.path.join(arcpy.env.scratchGDB, "_prior_sj")
+        if arcpy.Exists(sj_fc):
+            arcpy.management.Delete(sj_fc)
+
+        arcpy.analysis.SpatialJoin(
+            target_features=work_fc,
+            join_features=prior_input,
+            out_feature_class=sj_fc,
+            join_operation="JOIN_ONE_TO_ONE",
+            join_type="KEEP_ALL",
+            match_option="LARGEST_OVERLAP",
+        )
+
+        sj_fields = {f.name for f in arcpy.ListFields(sj_fc)}
+
+        def resolve(name):
+            """SpatialJoin suffixes with _1 on collision; prior fields usually win that suffix."""
+            for cand in (name + "_1", name):
+                if cand in sj_fields:
+                    return cand
+            return None
+
+        # Prior-side field names in SJ output: FIPS from prior is likely FIPS_1
+        prior_pname_fld = resolve("PNAME")
+        prior_pr_fld = resolve("PR")
+        prior_fips_fld = resolve("FIPS")
+
+        read_fields = ["TARGET_FID"]
+        for f in (prior_pname_fld, prior_pr_fld, prior_fips_fld):
+            if f:
+                read_fields.append(f)
+
+        hints = {}
+        with arcpy.da.SearchCursor(sj_fc, read_fields) as cur:
+            for row in cur:
+                d = dict(zip(read_fields, row))
+                tfid = d["TARGET_FID"]
+                pname_v = d.get(prior_pname_fld, "") if prior_pname_fld else ""
+                pr_v = d.get(prior_pr_fld, "") if prior_pr_fld else ""
+                fips_v = d.get(prior_fips_fld, "") if prior_fips_fld else ""
+                # Prior key: prefer PR, else PNAME
+                if pr_v:
+                    pk = base_key(fips_v, pr_v)
+                elif pname_v:
+                    pk = base_key(fips_v, pname_v)
+                else:
+                    pk = ""
+                hints[tfid] = {
+                    "PRIOR_PNAME": str(pname_v) if pname_v else "",
+                    "PRIOR_PR": str(pr_v) if pr_v else "",
+                    "PRIOR_KEY": pk,
+                }
+
+        with arcpy.da.UpdateCursor(
+            work_fc, ["OID@", "PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"]
+        ) as cur:
+            for row in cur:
+                h = hints.get(row[0], {})
+                cur.updateRow([
+                    row[0],
+                    h.get("PRIOR_PNAME", ""),
+                    h.get("PRIOR_PR", ""),
+                    h.get("PRIOR_KEY", ""),
+                ])
+
+        try:
+            arcpy.management.Delete(sj_fc)
+        except Exception:
+            pass
+
+        # Reverse-lookup: for each result row, find current polygon OIDs whose
+        # PRIOR_KEY matches the result's MATCH_KEY.
+        key_to_oids = defaultdict(list)
+        with arcpy.da.SearchCursor(work_fc, ["OID@", "PRIOR_KEY"]) as cur:
+            for oid, pk in cur:
+                if pk:
+                    key_to_oids[pk].append(oid)
+
+        tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
+        if "HINT_POLY_OIDS" not in tbl_fields:
+            arcpy.management.AddField(
+                work_tbl, "HINT_POLY_OIDS", "TEXT", field_length=100
+            )
+
+        tagged = 0
+        with arcpy.da.UpdateCursor(
+            work_tbl, ["MATCH_KEY", "HINT_POLY_OIDS"]
+        ) as cur:
+            for row in cur:
+                mk = row[0] or ""
+                oids = key_to_oids.get(mk, [])
+                hint = ",".join(str(o) for o in oids)
+                if hint:
+                    tagged += 1
+                cur.updateRow([row[0], hint])
+
+        matched_hints = sum(
+            1 for v in hints.values() if v.get("PRIOR_KEY")
+        )
+        arcpy.AddMessage(
+            f"Prior hints: tagged {matched_hints} current polygons with a prior "
+            f"overlap; {tagged} result rows got a current-polygon suggestion."
+        )
+
     # ---------- Build deliverable + match report ----------
 
     def _build_joined_and_report(self, work_fc, work_tbl, joined_fc,
@@ -644,10 +795,13 @@ class MatchPrecincts:
         result_fields_upper = [c.upper() for c in result_cols]
 
         existing_fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        has_prior = {"PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"} <= existing_fc_fields
         poly_fields = ["OID@", "FIPS", "CNAME"]
         for f in ("PNAME", "PR", "MATCH_KEY", "MATCH_STATUS"):
             if f in existing_fc_fields or f in ("MATCH_KEY", "MATCH_STATUS"):
                 poly_fields.append(f)
+        if has_prior:
+            poly_fields += ["PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"]
 
         poly_by_key = defaultdict(list)
         all_polys = []
@@ -658,21 +812,29 @@ class MatchPrecincts:
                 poly_by_key[k].append(d)
                 all_polys.append(d)
 
+        existing_tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
+        has_tbl_hint = "HINT_POLY_OIDS" in existing_tbl_fields
         res_fields = ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
                       "MATCH_KEY", "MATCH_STATUS", "SPLIT_COUNT"] + \
                      result_fields_upper
+        if has_tbl_hint:
+            res_fields.append("HINT_POLY_OIDS")
         res_rows = []
         with arcpy.da.SearchCursor(work_tbl, res_fields) as cur:
             for row in cur:
                 res_rows.append(dict(zip(res_fields, row)))
 
-        report_cols = (
-            ["MATCH_STATUS", "STA", "FIPS", "CNAME", "MATCH_KEY",
-             "RESULT_PNAME", "RESULT_VF_PNAME",
-             "POLY_COUNT", "POLY_OIDS", "POLY_PNAMES", "POLY_PRS",
-             "SPLIT_COUNT"]
-            + result_fields_upper
-        )
+        base_cols = [
+            "MATCH_STATUS", "STA", "FIPS", "CNAME", "MATCH_KEY",
+            "RESULT_PNAME", "RESULT_VF_PNAME",
+            "POLY_COUNT", "POLY_OIDS", "POLY_PNAMES", "POLY_PRS",
+            "SPLIT_COUNT",
+        ]
+        if has_prior:
+            base_cols += ["POLY_PRIOR_PNAMES", "POLY_PRIOR_PRS", "POLY_PRIOR_KEYS"]
+        if has_tbl_hint:
+            base_cols += ["HINT_POLY_OIDS"]
+        report_cols = base_cols + result_fields_upper
 
         def _poly_cell(polys, field, sep=" | "):
             vals = [str(p.get(field, "") or "") for p in polys]
@@ -699,6 +861,12 @@ class MatchPrecincts:
                 "POLY_PRS": _poly_cell(polys, "PR"),
                 "SPLIT_COUNT": r.get("SPLIT_COUNT", ""),
             }
+            if has_prior:
+                row["POLY_PRIOR_PNAMES"] = _poly_cell(polys, "PRIOR_PNAME")
+                row["POLY_PRIOR_PRS"] = _poly_cell(polys, "PRIOR_PR")
+                row["POLY_PRIOR_KEYS"] = _poly_cell(polys, "PRIOR_KEY")
+            if has_tbl_hint:
+                row["HINT_POLY_OIDS"] = r.get("HINT_POLY_OIDS", "") or ""
             for c in result_fields_upper:
                 row[c] = r.get(c, 0)
             report_rows.append(row)
@@ -721,6 +889,12 @@ class MatchPrecincts:
                 "POLY_PRS": str(p.get("PR", "") or ""),
                 "SPLIT_COUNT": "",
             }
+            if has_prior:
+                row["POLY_PRIOR_PNAMES"] = str(p.get("PRIOR_PNAME", "") or "")
+                row["POLY_PRIOR_PRS"] = str(p.get("PRIOR_PR", "") or "")
+                row["POLY_PRIOR_KEYS"] = str(p.get("PRIOR_KEY", "") or "")
+            if has_tbl_hint:
+                row["HINT_POLY_OIDS"] = ""
             for c in result_fields_upper:
                 row[c] = 0
             report_rows.append(row)

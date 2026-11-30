@@ -62,6 +62,7 @@ Open the **Match Precinct Results to Geometry** tool:
 | Input precinct feature layer | Feature layer of precinct geometry (shapefile, GDB FC, or layer on the map). Drag from the Contents pane. |
 | Election code | `G26` for 2026 general; year drives the output paths |
 | Refresh from edits | Leave unchecked on first run |
+| Previous matched precincts (optional) | Prior-election matched-results feature layer (e.g. `WY_2024_Results`). When supplied, adds prior-year context to help resolve orphans without changing auto-match assignments. |
 
 The state code and year come from the input table's `sta` and `yr` columns;
 no need to type them.
@@ -100,6 +101,23 @@ no need to type them.
 
 Polygons that were auto-dissolved get a `DISSOLVE_COUNT` field showing how
 many source polygons merged into that feature.
+
+### Prior-election hints (optional)
+
+When a previous matched-precincts feature layer is supplied, the tool
+spatial-joins current polygons to prior polygons (`LARGEST_OVERLAP`) and
+writes three advisory fields onto the working polygon FC:
+
+- `PRIOR_PNAME` — the prior-year PNAME of the overlapping precinct
+- `PRIOR_PR` — the prior-year PR
+- `PRIOR_KEY` — a normalized key computed from the prior polygon's FIPS + PR
+
+It also adds a `HINT_POLY_OIDS` field on the working results table pointing
+to the current polygon-OIDs whose `PRIOR_KEY` matches that result row's
+`MATCH_KEY` — i.e. "last year this result row belonged to the polygon that
+currently lives here." Useful for untangling orphans caused by renames or
+splits between elections. Auto-match assignments do not change based on
+hints; they are advisory only.
 
 ## Assumptions
 

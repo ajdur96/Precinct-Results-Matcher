@@ -1,39 +1,46 @@
 """
 PrecinctMatching.pyt - ArcGIS Pro Python Toolbox for matching a state precinct
-election-results CSV to a precinct-geometry shapefile.
+election-results table to a precinct-geometry feature layer.
 
 Tool: "Match Precinct Results to Geometry"
 
 Parameters:
-    - Input results CSV (state precinct-level results, standard column scheme)
-    - Input precinct shapefile (state precinct geometry)
+    - Input results table (standard precinct results scheme)
+    - Input precinct feature layer
     - Election code (e.g. G26 - G for General, YY for year)
     - Refresh from edits (bool)
 
 Outputs:
     - Working polygon FC in the Pro project's default GDB
-        ({STATE}_{YEAR}_WorkingPrecincts)
+        ({STATE}_{YEAR}_WorkingPrecincts)  -- auto-dissolved stacked
+        duplicates and ballot-style splits.
     - Working results standalone table in the default GDB
         ({STATE}_{YEAR}_WorkingResults)
     - Joined deliverable FC in R:\\PrecinctDev{YEAR}\\Results\\PrecinctResults{YEAR}.gdb
-        ({STATE}_{YEAR}_Precincts)
+        ({STATE}_{YEAR}_Precincts)  -- results joined on MATCHED rows only;
+        conflict / orphan polygons get null result columns.
     - Match report CSV at R:\\PrecinctDev{YEAR}\\Results\\{STATE}_{YEAR}_MatchReport.csv
+        -- one row per result record + one row per orphan polygon. Sum of
+        result columns across rows whose MATCH_STATUS != 'ORPHAN_POLYGON'
+        equals the sum of the input table byte-for-byte.
 
-On first run the working artifacts are populated with auto-matched MATCH_KEYs,
-added to the active map with a live join on MATCH_KEY, and the layers get a
-definition query filtering to MATCH_STATUS <> 'MATCHED' so the problems show
-first. The deliverable FC and match report are written at the same time.
-
-When the user has manually edited MATCH_KEY values on either side to resolve
-unmatched rows, they re-run the tool with Refresh from edits checked. That
-rebuilds the deliverable FC and match report from the current (edited)
-working artifacts without re-running auto-match.
+v2 changes:
+    - Dissolve step runs before matching. Polygons with identical
+      (FIPS, base PNAME, base PR) collapse to one feature; "base" strips a
+      trailing -XX ballot-style suffix.
+    - Two-pass bipartite match: pass 1 on PNAME, pass 2 on PR for polygons
+      still unmatched. Polygons and result rows always share the same
+      MATCH_KEY on a matched pair.
+    - CONFLICT is subtyped: CONFLICT_DUP_POLY, CONFLICT_DUP_RESULT,
+      CONFLICT_AMBIGUOUS.
+    - Deliverable FC only joins MATCHED rows so totals don't double-count.
 """
 from __future__ import annotations
 
 import csv as _csv
 import os
 import re
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import arcpy
@@ -60,6 +67,16 @@ def norm_pname(s) -> str:
     return "-".join(p.zfill(2) if p.isdigit() else p for p in s.split("-"))
 
 
+_BALLOT_SUFFIX_RE = re.compile(r"-[A-Z]{2}$")
+
+
+def strip_ballot_suffix(s: str) -> str:
+    """Strip a trailing '-XX' where XX is two uppercase letters. Call AFTER
+    norm_pname. This folds ballot-style splits like 14-00-FG, 14-00-LP,
+    14-00-RR down to a common base 14-00."""
+    return _BALLOT_SUFFIX_RE.sub("", s)
+
+
 def fips5(v) -> str:
     """Zero-padded 5-digit county FIPS."""
     if v is None or (isinstance(v, float) and pd.isna(v)):
@@ -73,9 +90,10 @@ def fips5(v) -> str:
         return s
 
 
-def make_key(fips, pname) -> str:
-    f = fips5(fips)
-    n = norm_pname(pname)
+def base_key(fips_v, raw) -> str:
+    """Normalized-and-stripped match key used for dissolve / matching."""
+    f = fips5(fips_v)
+    n = strip_ballot_suffix(norm_pname(raw))
     if not f or not n:
         return ""
     return f"{f}|{n}"
@@ -91,10 +109,8 @@ def year_from_df(df: pd.DataFrame) -> int:
 
 
 def read_table_as_strings(in_table) -> pd.DataFrame:
-    """Read any arcpy-addressable table (GDB table, CSV-as-table-view,
-    feature-class attribute table, standalone table) into a DataFrame with
-    every column coerced to string. Null values become ''. Column names are
-    lowercased."""
+    """Read any arcpy-addressable table into a DataFrame with every column
+    coerced to string. Null values become ''. Column names are lowercased."""
     fields = [f.name for f in arcpy.ListFields(in_table)
               if f.type not in ("Geometry", "OID", "Blob", "Raster")]
     if not fields:
@@ -106,6 +122,25 @@ def read_table_as_strings(in_table) -> pd.DataFrame:
     df = pd.DataFrame(rows, columns=fields)
     df.columns = [c.lower() for c in df.columns]
     return df
+
+
+def classify_status(key: str, poly_count: int, res_count: int) -> str:
+    """Map (polygon-count, result-count) under a MATCH_KEY to a status label."""
+    if not key:
+        return "ORPHAN_POLYGON" if poly_count > 0 else "ORPHAN_RESULT"
+    if poly_count == 1 and res_count == 1:
+        return "MATCHED"
+    if poly_count >= 1 and res_count == 0:
+        return "ORPHAN_POLYGON"
+    if poly_count == 0 and res_count >= 1:
+        return "ORPHAN_RESULT"
+    if poly_count > 1 and res_count > 1:
+        return "CONFLICT_AMBIGUOUS"
+    if poly_count > 1:
+        return "CONFLICT_DUP_POLY"
+    if res_count > 1:
+        return "CONFLICT_DUP_RESULT"
+    return "MATCHED"
 
 
 # ---------- Toolbox ----------
@@ -129,7 +164,7 @@ class MatchPrecincts:
         self.canRunInBackground = False
 
     def getParameterInfo(self):
-        p_csv = arcpy.Parameter(
+        p_tbl = arcpy.Parameter(
             displayName="Input results table",
             name="input_table",
             datatype="GPTableView",
@@ -163,7 +198,7 @@ class MatchPrecincts:
         )
         p_refresh.value = False
 
-        return [p_csv, p_shp, p_elec, p_refresh]
+        return [p_tbl, p_shp, p_elec, p_refresh]
 
     def isLicensed(self):
         return True
@@ -176,16 +211,14 @@ class MatchPrecincts:
         election = parameters[2].valueAsText.upper().strip()
         refresh = bool(parameters[3].value)
 
-        # --- Read input table (all strings, then numerics coerced) ---
+        # --- Read input table ---
         arcpy.AddMessage(f"Reading input table: {table_input}")
         df = read_table_as_strings(table_input)
-
         missing = [c for c in EXPECTED_CSV_COLUMNS if c not in df.columns]
         if missing:
             arcpy.AddWarning(
-                f"Input table missing expected columns {missing} - schema "
-                "may have drifted; proceeding but review the tool output "
-                "carefully."
+                f"Input table missing expected columns {missing} - schema may "
+                "have drifted; proceeding but review the tool output carefully."
             )
 
         year = year_from_df(df)
@@ -194,21 +227,19 @@ class MatchPrecincts:
             elec_year = 2000 + int(elec_yy) if len(elec_yy) <= 2 else int(elec_yy)
             if elec_year != year:
                 arcpy.AddWarning(
-                    f"Election code implies year {elec_year} but CSV yr "
+                    f"Election code implies year {elec_year} but table yr "
                     f"column says {year}. Using {year}."
                 )
 
         state = str(df["sta"].iloc[0]).upper().strip()
         arcpy.AddMessage(f"State={state}  Year={year}  Election={election}")
 
-        # Result columns = numeric columns whose name starts with the election code
         prefix = election.lower()
         result_cols = [c for c in df.columns
                        if c.startswith(prefix) and c not in EXPECTED_CSV_COLUMNS]
         if not result_cols:
             raise RuntimeError(
-                f"No result columns in CSV start with '{prefix}'. Check the "
-                "election code parameter."
+                f"No result columns in table start with '{prefix}'."
             )
         arcpy.AddMessage(f"Result columns detected: {len(result_cols)}")
         for c in result_cols:
@@ -226,8 +257,7 @@ class MatchPrecincts:
             aprx = arcpy.mp.ArcGISProject("CURRENT")
         except (OSError, RuntimeError) as e:
             raise RuntimeError(
-                "This tool requires an active ArcGIS Pro project (uses the "
-                "default GDB and active map)."
+                "This tool requires an active ArcGIS Pro project."
             ) from e
         default_gdb = aprx.defaultGeodatabase
 
@@ -239,9 +269,7 @@ class MatchPrecincts:
         if active_map is None:
             maps = aprx.listMaps()
             if not maps:
-                raise RuntimeError(
-                    "No map in the active Pro project. Add a map and re-run."
-                )
+                raise RuntimeError("No map in the active Pro project.")
             active_map = maps[0]
 
         work_fc_name = f"{state}_{year}_WorkingPrecincts"
@@ -254,15 +282,12 @@ class MatchPrecincts:
         report_path = gdb_folder / f"{state}_{year}_MatchReport.csv"
 
         if refresh:
-            arcpy.AddMessage(
-                "Refresh mode - rebuilding deliverable from current working "
-                "artifacts, honoring manual edits."
-            )
+            arcpy.AddMessage("Refresh mode - honoring manual MATCH_KEY edits.")
             self._refresh(work_fc, work_tbl, joined_fc, report_path, result_cols)
             arcpy.AddMessage("Refresh complete.")
             return
 
-        # --- Validate shapefile fields ---
+        # --- Validate feature-layer fields ---
         shp_fields = {f.name for f in arcpy.ListFields(features_input)}
         missing_shp = [f for f in EXPECTED_SHP_FIELDS if f not in shp_fields]
         if missing_shp:
@@ -271,7 +296,7 @@ class MatchPrecincts:
                 f"{missing_shp} - schema may have drifted; results may degrade."
             )
 
-        # --- Aggregate CSV by (fips5, norm_pname) ---
+        # --- Aggregate input table by (fips5, norm_pname) ---
         df["_fips5"] = df["fips"].apply(fips5)
         df["_npname"] = df["pname"].apply(norm_pname)
         df = df[(df["_fips5"] != "") & (df["_npname"] != "")].copy()
@@ -288,143 +313,227 @@ class MatchPrecincts:
         agg = pd.merge(ids, sums, on=["_fips5", "_npname"])
         agg = agg.rename(columns={"_fips5": "FIPS"})
         agg["MATCH_KEY"] = agg["FIPS"] + "|" + agg["_npname"]
+        # alt key from vf_pname (same post-strip form as match key)
+        agg["ALT_KEY"] = agg.apply(
+            lambda r: base_key(r["FIPS"], r["VF_PNAME"]) if r["VF_PNAME"] else "",
+            axis=1,
+        )
+        agg.loc[agg["ALT_KEY"] == agg["MATCH_KEY"], "ALT_KEY"] = ""
         agg = agg.drop(columns=["_npname"])
 
         arcpy.AddMessage(
-            f"Aggregated CSV: {len(df)} rows -> {len(agg)} precinct records "
+            f"Aggregated input: {len(df)} rows -> {len(agg)} precinct records "
             f"({(agg['SPLIT_COUNT'] > 1).sum()} collapsed splits)."
         )
 
-        # --- Copy shapefile into default GDB as working FC ---
-        arcpy.AddMessage(f"Creating working polygon FC: {work_fc_name}")
+        # --- Dissolve step: build pre-dissolve FC with BASE_PNAME / BASE_PR ---
+        pre_dissolve_name = f"{work_fc_name}_Pre"
+        pre_dissolve = os.path.join(default_gdb, pre_dissolve_name)
+        if arcpy.Exists(pre_dissolve):
+            arcpy.management.Delete(pre_dissolve)
+        arcpy.management.CopyFeatures(features_input, pre_dissolve)
+
+        pre_fields = {f.name for f in arcpy.ListFields(pre_dissolve)}
+        has_pname = "PNAME" in pre_fields
+        has_pr = "PR" in pre_fields
+
+        new_fields = []
+        if "BASE_PNAME" not in pre_fields:
+            new_fields.append(["BASE_PNAME", "TEXT", None, 100])
+        if "BASE_PR" not in pre_fields:
+            new_fields.append(["BASE_PR", "TEXT", None, 100])
+        if new_fields:
+            arcpy.management.AddFields(pre_dissolve, new_fields)
+
+        upd_fields = ["FIPS"]
+        if has_pname:
+            upd_fields.append("PNAME")
+        if has_pr:
+            upd_fields.append("PR")
+        upd_fields += ["BASE_PNAME", "BASE_PR"]
+
+        with arcpy.da.UpdateCursor(pre_dissolve, upd_fields) as cur:
+            for row in cur:
+                vals = list(row)
+                d = dict(zip(upd_fields, vals))
+                f5 = fips5(d["FIPS"])
+                pname_raw = d.get("PNAME", "") if has_pname else ""
+                pr_raw = d.get("PR", "") if has_pr else ""
+                bp = strip_ballot_suffix(norm_pname(pname_raw))
+                br = strip_ballot_suffix(norm_pname(pr_raw))
+                d["BASE_PNAME"] = bp
+                d["BASE_PR"] = br
+                d["FIPS"] = d["FIPS"] if d["FIPS"] not in (None, "") else ""
+                cur.updateRow([d[f] for f in upd_fields])
+
+        # --- Dissolve on (FIPS, BASE_PNAME, BASE_PR) ---
+        arcpy.AddMessage("Dissolving stacked / ballot-style polygons...")
         if arcpy.Exists(work_fc):
             arcpy.management.Delete(work_fc)
-        arcpy.management.CopyFeatures(features_input, work_fc)
 
-        existing = {f.name for f in arcpy.ListFields(work_fc)}
-        if "MATCH_KEY" not in existing:
-            arcpy.management.AddField(work_fc, "MATCH_KEY", "TEXT",
-                                      field_length=MATCH_KEY_LEN)
-        if "MATCH_STATUS" not in existing:
-            arcpy.management.AddField(work_fc, "MATCH_STATUS", "TEXT",
-                                      field_length=20)
+        oid_fld = arcpy.Describe(pre_dissolve).OIDFieldName
+        stat_fields = []
+        for f in ("CNAME", "PNAME", "PR", "SD", "LD"):
+            if f in pre_fields:
+                stat_fields.append([f, "FIRST"])
+        stat_fields.append([oid_fld, "COUNT"])
 
-        # --- Compute candidate match keys from polygons ---
-        poly_candidate_fields = [f for f in ("PNAME", "PR") if f in shp_fields]
-        poly_cur_fields = ["OID@", "FIPS"] + poly_candidate_fields
+        arcpy.management.Dissolve(
+            in_features=pre_dissolve,
+            out_feature_class=work_fc,
+            dissolve_field=["FIPS", "BASE_PNAME", "BASE_PR"],
+            statistics_fields=stat_fields,
+            multi_part="MULTI_PART",
+        )
+        arcpy.management.Delete(pre_dissolve)
+
+        # Rename FIRST_<field> back to <field>
+        work_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        for orig in ("CNAME", "PNAME", "PR", "SD", "LD"):
+            stat_name = f"FIRST_{orig}"
+            if stat_name in work_fields and orig not in work_fields:
+                try:
+                    arcpy.management.AlterField(
+                        work_fc, stat_name, orig, orig
+                    )
+                except Exception as e:
+                    arcpy.AddWarning(f"Rename {stat_name} -> {orig} failed: {e}")
+        work_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        count_name = f"COUNT_{oid_fld}"
+        if count_name in work_fields and "DISSOLVE_COUNT" not in work_fields:
+            try:
+                arcpy.management.AlterField(
+                    work_fc, count_name, "DISSOLVE_COUNT", "Dissolve Count"
+                )
+            except Exception as e:
+                arcpy.AddWarning(f"Rename {count_name} failed: {e}")
+
+        n_pre = int(arcpy.management.GetCount(features_input)[0])
+        n_post = int(arcpy.management.GetCount(work_fc)[0])
+        arcpy.AddMessage(
+            f"Polygons: {n_pre} -> {n_post} after dissolve "
+            f"({n_pre - n_post} merged away)."
+        )
+
+        # Add MATCH_KEY / MATCH_STATUS
+        work_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        add_batch = []
+        if "MATCH_KEY" not in work_fields:
+            add_batch.append(["MATCH_KEY", "TEXT", None, MATCH_KEY_LEN])
+        if "MATCH_STATUS" not in work_fields:
+            add_batch.append(["MATCH_STATUS", "TEXT", None, 25])
+        if add_batch:
+            arcpy.management.AddFields(work_fc, add_batch)
+
+        # --- Two-pass matching ---
         poly_rows = []
-        with arcpy.da.SearchCursor(work_fc, poly_cur_fields) as cur:
-            for row in cur:
-                d = dict(zip(poly_cur_fields, row))
-                f5 = fips5(d["FIPS"])
-                cands = []
-                for fld in poly_candidate_fields:
-                    v = d.get(fld)
-                    if v is None or str(v).strip() == "":
-                        continue
-                    k = make_key(f5, v)
-                    if k and k not in cands:
-                        cands.append(k)
+        with arcpy.da.SearchCursor(
+                work_fc, ["OID@", "FIPS", "BASE_PNAME", "BASE_PR"]) as cur:
+            for oid, f, bp, br in cur:
+                f5 = fips5(f)
                 poly_rows.append({
-                    "oid": d["OID@"],
-                    "fips5": f5,
-                    "candidates": cands,
+                    "oid": oid,
+                    "pname_key": f"{f5}|{bp}" if bp else "",
+                    "pr_key": f"{f5}|{br}" if br else "",
                 })
 
-        # Candidate keys from result rows (pname = primary, vf_pname = fallback)
-        result_candidates = {}  # agg_idx -> list[str]
+        csv_pname_keys = set(k for k in agg["MATCH_KEY"] if k)
+        csv_alt_keys = set(k for k in agg["ALT_KEY"] if k)
+        csv_any_keys = csv_pname_keys | csv_alt_keys
+
+        # Pass 1: polygons whose BASE_PNAME matches an input-table key
+        poly_pname_matched = set()
+        for p in poly_rows:
+            if p["pname_key"] and p["pname_key"] in csv_any_keys:
+                poly_pname_matched.add(p["pname_key"])
+
+        poly_key = {}
+        for p in poly_rows:
+            if p["pname_key"] and p["pname_key"] in csv_any_keys:
+                poly_key[p["oid"]] = p["pname_key"]
+            elif (p["pr_key"]
+                  and p["pr_key"] in csv_any_keys
+                  and p["pr_key"] not in poly_pname_matched):
+                # Pass 2: PR fallback, only if the key isn't claimed by another polygon's PNAME
+                poly_key[p["oid"]] = p["pr_key"]
+            else:
+                # Fallback for display when unmatched
+                poly_key[p["oid"]] = p["pname_key"] or p["pr_key"] or ""
+
+        poly_keys_in_use = set(k for k in poly_key.values() if k)
+
+        # Result side picks the same key its matched polygon(s) picked
+        res_key = {}
         for idx, row in agg.iterrows():
-            cands = [row["MATCH_KEY"]]
-            vf = str(row.get("VF_PNAME", "") or "").strip()
-            if vf:
-                k2 = make_key(row["FIPS"], vf)
-                if k2 and k2 not in cands:
-                    cands.append(k2)
-            result_candidates[idx] = cands
-
-        # Inverted index: key -> {poly_oids, res_idxs}
-        key_index = {}
-        for prow in poly_rows:
-            for k in prow["candidates"]:
-                e = key_index.setdefault(k, {"poly_oids": set(), "res_idxs": set()})
-                e["poly_oids"].add(prow["oid"])
-        for idx, cands in result_candidates.items():
-            for k in cands:
-                e = key_index.setdefault(k, {"poly_oids": set(), "res_idxs": set()})
-                e["res_idxs"].add(idx)
-
-        def _conflict(entry):
-            return len(entry["poly_oids"]) > 1 or len(entry["res_idxs"]) > 1
-
-        # Assign each polygon a MATCH_KEY (first candidate that joins; else first)
-        poly_assigned = {}  # oid -> (key, status)
-        for prow in poly_rows:
-            chosen = None
-            for k in prow["candidates"]:
-                if key_index[k]["res_idxs"]:
-                    chosen = k
-                    break
-            if chosen is None:
-                chosen = prow["candidates"][0] if prow["candidates"] else ""
-                status = "ORPHAN_POLYGON"
+            mk = row["MATCH_KEY"]
+            ak = row["ALT_KEY"]
+            if mk and mk in poly_keys_in_use:
+                res_key[idx] = mk
+            elif ak and ak in poly_keys_in_use:
+                res_key[idx] = ak
             else:
-                status = "CONFLICT" if _conflict(key_index[chosen]) else "MATCHED"
-            poly_assigned[prow["oid"]] = (chosen, status)
+                res_key[idx] = mk  # orphan -- display as its pname-derived key
 
-        # Assign each result row a MATCH_KEY
-        res_assigned = {}  # idx -> (key, status)
-        for idx, cands in result_candidates.items():
-            chosen = None
-            for k in cands:
-                if key_index[k]["poly_oids"]:
-                    chosen = k
-                    break
-            if chosen is None:
-                chosen = cands[0] if cands else ""
-                status = "ORPHAN_RESULT"
-            else:
-                status = "CONFLICT" if _conflict(key_index[chosen]) else "MATCHED"
-            res_assigned[idx] = (chosen, status)
+        poly_key_counts = Counter(k for k in poly_key.values() if k)
+        res_key_counts = Counter(k for k in res_key.values() if k)
 
-        # --- Write MATCH_KEY, MATCH_STATUS to polygon FC ---
+        poly_status = {}
+        for oid, k in poly_key.items():
+            pc = poly_key_counts.get(k, 0)
+            rc = res_key_counts.get(k, 0)
+            poly_status[oid] = classify_status(k, pc, rc) if pc > 0 else "ORPHAN_POLYGON"
+
+        res_status = {}
+        for idx, k in res_key.items():
+            pc = poly_key_counts.get(k, 0)
+            rc = res_key_counts.get(k, 0)
+            res_status[idx] = classify_status(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
+
+        # Write to polygon FC
         with arcpy.da.UpdateCursor(
                 work_fc, ["OID@", "MATCH_KEY", "MATCH_STATUS"]) as cur:
             for row in cur:
-                k, s = poly_assigned.get(row[0], ("", "ORPHAN_POLYGON"))
-                cur.updateRow([row[0], k, s])
+                oid = row[0]
+                cur.updateRow([
+                    oid,
+                    poly_key.get(oid, ""),
+                    poly_status.get(oid, "ORPHAN_POLYGON"),
+                ])
 
-        # --- Create working results standalone table ---
+        # --- Create working results table ---
         arcpy.AddMessage(f"Creating working results table: {work_tbl_name}")
         if arcpy.Exists(work_tbl):
             arcpy.management.Delete(work_tbl)
         arcpy.management.CreateTable(default_gdb, work_tbl_name)
-        arcpy.management.AddField(work_tbl, "STA", "TEXT", field_length=2)
-        arcpy.management.AddField(work_tbl, "FIPS", "TEXT", field_length=5)
-        arcpy.management.AddField(work_tbl, "CNAME", "TEXT", field_length=50)
-        arcpy.management.AddField(work_tbl, "PNAME", "TEXT", field_length=50)
-        arcpy.management.AddField(work_tbl, "VF_PNAME", "TEXT", field_length=50)
-        arcpy.management.AddField(work_tbl, "MATCH_KEY", "TEXT",
-                                  field_length=MATCH_KEY_LEN)
-        arcpy.management.AddField(work_tbl, "MATCH_STATUS", "TEXT",
-                                  field_length=20)
-        arcpy.management.AddField(work_tbl, "SPLIT_COUNT", "SHORT")
-        for c in result_cols:
-            arcpy.management.AddField(work_tbl, c.upper(), "LONG")
 
-        ins_fields = ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
-                      "MATCH_KEY", "MATCH_STATUS", "SPLIT_COUNT"] + \
-                     [c.upper() for c in result_cols]
+        id_fields = [
+            ["STA", "TEXT", None, 2],
+            ["FIPS", "TEXT", None, 5],
+            ["CNAME", "TEXT", None, 50],
+            ["PNAME", "TEXT", None, 50],
+            ["VF_PNAME", "TEXT", None, 50],
+            ["MATCH_KEY", "TEXT", None, MATCH_KEY_LEN],
+            ["MATCH_STATUS", "TEXT", None, 25],
+            ["SPLIT_COUNT", "SHORT"],
+        ]
+        batch_add = id_fields + [[c.upper(), "LONG"] for c in result_cols]
+        arcpy.management.AddFields(work_tbl, batch_add)
+
+        ins_fields = (
+            ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
+             "MATCH_KEY", "MATCH_STATUS", "SPLIT_COUNT"]
+            + [c.upper() for c in result_cols]
+        )
         with arcpy.da.InsertCursor(work_tbl, ins_fields) as cur:
             for idx, row in agg.iterrows():
-                k, s = res_assigned.get(idx, ("", "ORPHAN_RESULT"))
                 vals = [
                     (row.get("STA") or state),
                     row["FIPS"],
                     row.get("CNAME") or "",
                     row.get("PNAME") or "",
                     row.get("VF_PNAME") or "",
-                    k,
-                    s,
+                    res_key.get(idx, ""),
+                    res_status.get(idx, "ORPHAN_RESULT"),
                     int(row.get("SPLIT_COUNT") or 1),
                 ]
                 for c in result_cols:
@@ -445,8 +554,8 @@ class MatchPrecincts:
 
         arcpy.AddMessage(
             "Done. Review the joined working layers in the map (filtered to "
-            "non-MATCHED by default). Edit MATCH_KEY on either side to resolve "
-            "problems, then re-run with 'Refresh from edits' checked."
+            "non-MATCHED by default). Edit MATCH_KEY on either side to "
+            "resolve problems, then re-run with 'Refresh from edits' checked."
         )
 
     # ---------- Refresh mode ----------
@@ -463,44 +572,31 @@ class MatchPrecincts:
                 "without 'Refresh from edits' first."
             )
 
-        # Recount MATCH_KEYs on both sides and recompute MATCH_STATUS
-        poly_counts = {}
+        poly_counts = Counter()
         with arcpy.da.SearchCursor(work_fc, ["MATCH_KEY"]) as cur:
             for (k,) in cur:
-                k = k or ""
-                poly_counts[k] = poly_counts.get(k, 0) + 1
-        res_counts = {}
+                poly_counts[k or ""] += 1
+        res_counts = Counter()
         with arcpy.da.SearchCursor(work_tbl, ["MATCH_KEY"]) as cur:
             for (k,) in cur:
-                k = k or ""
-                res_counts[k] = res_counts.get(k, 0) + 1
-
-        def poly_status(k):
-            if not k:
-                return "ORPHAN_POLYGON"
-            if res_counts.get(k, 0) == 0:
-                return "ORPHAN_POLYGON"
-            if poly_counts.get(k, 0) > 1 or res_counts.get(k, 0) > 1:
-                return "CONFLICT"
-            return "MATCHED"
-
-        def res_status(k):
-            if not k:
-                return "ORPHAN_RESULT"
-            if poly_counts.get(k, 0) == 0:
-                return "ORPHAN_RESULT"
-            if poly_counts.get(k, 0) > 1 or res_counts.get(k, 0) > 1:
-                return "CONFLICT"
-            return "MATCHED"
+                res_counts[k or ""] += 1
 
         with arcpy.da.UpdateCursor(
                 work_fc, ["MATCH_KEY", "MATCH_STATUS"]) as cur:
             for row in cur:
-                cur.updateRow([row[0], poly_status(row[0] or "")])
+                k = row[0] or ""
+                pc = poly_counts.get(k, 0)
+                rc = res_counts.get(k, 0)
+                s = classify_status(k, pc, rc) if pc > 0 else "ORPHAN_POLYGON"
+                cur.updateRow([row[0], s])
         with arcpy.da.UpdateCursor(
                 work_tbl, ["MATCH_KEY", "MATCH_STATUS"]) as cur:
             for row in cur:
-                cur.updateRow([row[0], res_status(row[0] or "")])
+                k = row[0] or ""
+                pc = poly_counts.get(k, 0)
+                rc = res_counts.get(k, 0)
+                s = classify_status(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
+                cur.updateRow([row[0], s])
 
         self._build_joined_and_report(
             work_fc, work_tbl, joined_fc, report_path, result_cols
@@ -516,35 +612,51 @@ class MatchPrecincts:
         arcpy.management.CopyFeatures(work_fc, joined_fc)
 
         result_fields_upper = [c.upper() for c in result_cols]
-        arcpy.management.JoinField(
-            in_data=joined_fc,
-            in_field="MATCH_KEY",
-            join_table=work_tbl,
-            join_field="MATCH_KEY",
-            fields=result_fields_upper,
+
+        # Only MATCHED results contribute to the deliverable's result columns.
+        matched_view = "_matched_results_view"
+        if arcpy.Exists(matched_view):
+            arcpy.management.Delete(matched_view)
+        arcpy.management.MakeTableView(
+            work_tbl, matched_view, "MATCH_STATUS = 'MATCHED'"
         )
+        try:
+            arcpy.management.JoinField(
+                in_data=joined_fc,
+                in_field="MATCH_KEY",
+                join_table=matched_view,
+                join_field="MATCH_KEY",
+                fields=result_fields_upper,
+            )
+        finally:
+            try:
+                arcpy.management.Delete(matched_view)
+            except Exception:
+                pass
 
         arcpy.AddMessage(f"Writing match report: {report_path}")
         self._write_report(work_fc, work_tbl, report_path, result_cols)
 
     def _write_report(self, work_fc, work_tbl, report_path, result_cols):
-        """One-row-per-pair / per-orphan reconciliation CSV.
-        Sum of result columns across rows with MATCH_STATUS != 'ORPHAN_POLYGON'
-        equals the sum of the input CSV."""
+        """One row per result entry + one row per orphan polygon. Sum of
+        result columns across rows whose MATCH_STATUS != 'ORPHAN_POLYGON'
+        equals the input-table sum, regardless of conflict multiplicity."""
         result_fields_upper = [c.upper() for c in result_cols]
 
-        poly_fields = ["OID@", "FIPS", "CNAME", "PNAME", "PR",
-                       "MATCH_KEY", "MATCH_STATUS"]
-        # Tolerate missing PR/PNAME
         existing_fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
-        poly_fields = [f for f in poly_fields
-                       if f in ("OID@",) or f in existing_fc_fields]
+        poly_fields = ["OID@", "FIPS", "CNAME"]
+        for f in ("PNAME", "PR", "MATCH_KEY", "MATCH_STATUS"):
+            if f in existing_fc_fields or f in ("MATCH_KEY", "MATCH_STATUS"):
+                poly_fields.append(f)
 
-        poly_by_key = {}
+        poly_by_key = defaultdict(list)
+        all_polys = []
         with arcpy.da.SearchCursor(work_fc, poly_fields) as cur:
             for row in cur:
                 d = dict(zip(poly_fields, row))
-                poly_by_key.setdefault(d.get("MATCH_KEY", ""), []).append(d)
+                k = d.get("MATCH_KEY", "") or ""
+                poly_by_key[k].append(d)
+                all_polys.append(d)
 
         res_fields = ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
                       "MATCH_KEY", "MATCH_STATUS", "SPLIT_COUNT"] + \
@@ -557,78 +669,70 @@ class MatchPrecincts:
         report_cols = (
             ["MATCH_STATUS", "STA", "FIPS", "CNAME", "MATCH_KEY",
              "RESULT_PNAME", "RESULT_VF_PNAME",
-             "POLYGON_OID", "POLYGON_PNAME", "POLYGON_PR",
+             "POLY_COUNT", "POLY_OIDS", "POLY_PNAMES", "POLY_PRS",
              "SPLIT_COUNT"]
             + result_fields_upper
         )
 
-        matched_poly_oids = set()
+        def _poly_cell(polys, field, sep=" | "):
+            vals = [str(p.get(field, "") or "") for p in polys]
+            return sep.join(vals)
+
         report_rows = []
+        keys_covered_by_results = set()
 
         for r in res_rows:
-            polys = poly_by_key.get(r["MATCH_KEY"], [])
-            if polys:
-                for p in polys:
-                    matched_poly_oids.add(p["OID@"])
-                    row = {
-                        "MATCH_STATUS": r["MATCH_STATUS"],
-                        "STA": r.get("STA", ""),
-                        "FIPS": r.get("FIPS", ""),
-                        "CNAME": r.get("CNAME", ""),
-                        "MATCH_KEY": r["MATCH_KEY"],
-                        "RESULT_PNAME": r.get("PNAME", ""),
-                        "RESULT_VF_PNAME": r.get("VF_PNAME", ""),
-                        "POLYGON_OID": p["OID@"],
-                        "POLYGON_PNAME": p.get("PNAME", ""),
-                        "POLYGON_PR": p.get("PR", ""),
-                        "SPLIT_COUNT": r.get("SPLIT_COUNT", ""),
-                    }
-                    for c in result_fields_upper:
-                        row[c] = r.get(c, 0)
-                    report_rows.append(row)
-            else:
-                row = {
-                    "MATCH_STATUS": r["MATCH_STATUS"],
-                    "STA": r.get("STA", ""),
-                    "FIPS": r.get("FIPS", ""),
-                    "CNAME": r.get("CNAME", ""),
-                    "MATCH_KEY": r["MATCH_KEY"],
-                    "RESULT_PNAME": r.get("PNAME", ""),
-                    "RESULT_VF_PNAME": r.get("VF_PNAME", ""),
-                    "POLYGON_OID": "",
-                    "POLYGON_PNAME": "",
-                    "POLYGON_PR": "",
-                    "SPLIT_COUNT": r.get("SPLIT_COUNT", ""),
-                }
-                for c in result_fields_upper:
-                    row[c] = r.get(c, 0)
-                report_rows.append(row)
+            k = r.get("MATCH_KEY", "") or ""
+            polys = poly_by_key.get(k, []) if k else []
+            keys_covered_by_results.add(k)
+            row = {
+                "MATCH_STATUS": r.get("MATCH_STATUS", ""),
+                "STA": r.get("STA", ""),
+                "FIPS": r.get("FIPS", ""),
+                "CNAME": r.get("CNAME", ""),
+                "MATCH_KEY": k,
+                "RESULT_PNAME": r.get("PNAME", ""),
+                "RESULT_VF_PNAME": r.get("VF_PNAME", ""),
+                "POLY_COUNT": len(polys),
+                "POLY_OIDS": ",".join(str(p["OID@"]) for p in polys),
+                "POLY_PNAMES": _poly_cell(polys, "PNAME"),
+                "POLY_PRS": _poly_cell(polys, "PR"),
+                "SPLIT_COUNT": r.get("SPLIT_COUNT", ""),
+            }
+            for c in result_fields_upper:
+                row[c] = r.get(c, 0)
+            report_rows.append(row)
 
-        # Orphan polygons (not reached by any result row's join)
-        for key, polys in poly_by_key.items():
-            for p in polys:
-                if p["OID@"] in matched_poly_oids:
-                    continue
-                status = p.get("MATCH_STATUS", "ORPHAN_POLYGON") or "ORPHAN_POLYGON"
-                row = {
-                    "MATCH_STATUS": status,
-                    "STA": "",
-                    "FIPS": p.get("FIPS", ""),
-                    "CNAME": p.get("CNAME", ""),
-                    "MATCH_KEY": p.get("MATCH_KEY", ""),
-                    "RESULT_PNAME": "",
-                    "RESULT_VF_PNAME": "",
-                    "POLYGON_OID": p["OID@"],
-                    "POLYGON_PNAME": p.get("PNAME", ""),
-                    "POLYGON_PR": p.get("PR", ""),
-                    "SPLIT_COUNT": "",
-                }
-                for c in result_fields_upper:
-                    row[c] = 0
-                report_rows.append(row)
+        for p in all_polys:
+            k = p.get("MATCH_KEY", "") or ""
+            if k in keys_covered_by_results:
+                continue
+            row = {
+                "MATCH_STATUS": p.get("MATCH_STATUS", "") or "ORPHAN_POLYGON",
+                "STA": "",
+                "FIPS": p.get("FIPS", ""),
+                "CNAME": p.get("CNAME", ""),
+                "MATCH_KEY": k,
+                "RESULT_PNAME": "",
+                "RESULT_VF_PNAME": "",
+                "POLY_COUNT": 1,
+                "POLY_OIDS": str(p["OID@"]),
+                "POLY_PNAMES": str(p.get("PNAME", "") or ""),
+                "POLY_PRS": str(p.get("PR", "") or ""),
+                "SPLIT_COUNT": "",
+            }
+            for c in result_fields_upper:
+                row[c] = 0
+            report_rows.append(row)
 
-        status_order = {"MATCHED": 0, "CONFLICT": 1,
-                        "ORPHAN_RESULT": 2, "ORPHAN_POLYGON": 3}
+        status_order = {
+            "MATCHED": 0,
+            "CONFLICT_DUP_POLY": 1,
+            "CONFLICT_DUP_RESULT": 2,
+            "CONFLICT_AMBIGUOUS": 3,
+            "ORPHAN_RESULT": 4,
+            "ORPHAN_POLYGON": 5,
+        }
         report_rows.sort(key=lambda r: (
             str(r.get("FIPS", "")),
             status_order.get(r.get("MATCH_STATUS", ""), 9),
@@ -641,30 +745,22 @@ class MatchPrecincts:
             for row in report_rows:
                 w.writerow({k: row.get(k, "") for k in report_cols})
 
-        counts = {}
-        for r in report_rows:
-            counts[r["MATCH_STATUS"]] = counts.get(r["MATCH_STATUS"], 0) + 1
+        counts = Counter(r["MATCH_STATUS"] for r in report_rows)
         arcpy.AddMessage(
             "Match summary -- "
-            f"MATCHED: {counts.get('MATCHED', 0)}, "
-            f"ORPHAN_RESULT: {counts.get('ORPHAN_RESULT', 0)}, "
-            f"ORPHAN_POLYGON: {counts.get('ORPHAN_POLYGON', 0)}, "
-            f"CONFLICT: {counts.get('CONFLICT', 0)}"
+            + ", ".join(f"{k}: {v}" for k, v in sorted(
+                counts.items(), key=lambda kv: status_order.get(kv[0], 9)))
         )
 
     # ---------- Wire up map ----------
 
     def _wire_up_map(self, active_map, work_fc, work_tbl, report_path):
-        """Add working FC + table + report CSV to the active map, with a
-        live join on MATCH_KEY and definition queries filtered to
-        MATCH_STATUS <> 'MATCHED'."""
         fc_name = os.path.basename(work_fc)
         tbl_name = os.path.basename(work_tbl)
         report_name = os.path.basename(report_path)
 
-        # Remove any existing matching layers/tables so we start clean
         for lyr in list(active_map.listLayers()):
-            if lyr.name in (fc_name,):
+            if lyr.name == fc_name:
                 try:
                     active_map.removeLayer(lyr)
                 except Exception:
@@ -698,11 +794,10 @@ class MatchPrecincts:
                 )
             except Exception as e:
                 arcpy.AddWarning(
-                    f"AddJoin failed ({e}). The layers are in the map; create "
-                    "the join manually on MATCH_KEY."
+                    f"AddJoin failed ({e}). Layers are in the map; create the "
+                    "join manually on MATCH_KEY."
                 )
 
-        # Definition queries - show problems only
         if fc_layer is not None:
             try:
                 fc_layer.definitionQuery = (
@@ -719,7 +814,6 @@ class MatchPrecincts:
             except Exception:
                 pass
 
-        # Add the match report CSV as a standalone table
         try:
             active_map.addDataFromPath(str(report_path))
         except Exception as e:

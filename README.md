@@ -5,25 +5,33 @@ precinct geometry shapefiles.
 
 ## What it does
 
-Given a precinct-level results CSV and a precinct-geometry shapefile for a
-state, the tool:
+Given a precinct-level results table and a precinct-geometry feature layer
+for a state, the tool:
 
-1. Aggregates the CSV to one row per precinct (FIPS + normalized precinct name).
-2. Auto-matches each CSV row to a polygon, trying `PNAME` then `PR` on the
-   shapefile side and `pname` then `vf_pname` on the CSV side.
-3. Writes editable working artifacts (polygon FC + results table) to the Pro
+1. Aggregates the input table to one row per precinct (FIPS + normalized
+   precinct name).
+2. **Dissolves** polygons whose FIPS + base PNAME + base PR agree — "base"
+   strips a trailing `-XX` ballot-style suffix — so stacked duplicates and
+   ballot-style splits (e.g. `14-0-FG`, `14-0-LP`, `14-0-RR`) collapse to a
+   single feature.
+3. Auto-matches each result row to a polygon with a two-pass bipartite match:
+   PNAME first; PR as a fallback only if a polygon's PNAME didn't match
+   anything and the PR key isn't already claimed by another polygon's PNAME.
+4. Writes editable working artifacts (polygon FC + results table) to the Pro
    project's default GDB, each stamped with `MATCH_KEY` and `MATCH_STATUS`.
-4. Writes the joined deliverable feature class to
+5. Writes the joined deliverable feature class to
    `R:\PrecinctDev{YR}\Results\PrecinctResults{YR}.gdb` (creating the folder
-   and GDB if they don't exist).
-5. Writes a reconciliation CSV `{STATE}_{YR}_MatchReport.csv` next to the GDB.
-6. Adds the working FC + results table + report to the active map with a live
+   and GDB if they don't exist). Only `MATCHED` rows contribute result columns
+   to the deliverable — conflict/orphan polygons get nulls so totals never
+   double-count.
+6. Writes a reconciliation CSV `{STATE}_{YR}_MatchReport.csv` next to the GDB.
+7. Adds the working FC + results table + report to the active map with a live
    join on `MATCH_KEY` and definition queries filtered to
    `MATCH_STATUS <> 'MATCHED'` so problems show first.
 
-Rows in the results CSV that can't be matched to a polygon are kept in the
+Rows in the input table that can't be matched to a polygon are kept in the
 working results table (and in the match report CSV) with status `ORPHAN_RESULT`,
-so result totals reconcile to the input CSV exactly.
+so result totals reconcile to the input table exactly.
 
 ## Install
 
@@ -80,10 +88,18 @@ no need to type them.
 ### `MATCH_STATUS` values
 
 - `MATCHED` — joined to exactly one polygon.
-- `ORPHAN_RESULT` — CSV row with no polygon.
+- `ORPHAN_RESULT` — result row with no polygon.
 - `ORPHAN_POLYGON` — polygon with no results.
-- `CONFLICT` — the same `MATCH_KEY` appears on multiple polygons or multiple
-  result rows. Review and edit.
+- `CONFLICT_DUP_POLY` — multiple polygons share one result row. Usually a
+  "didn't fully dissolve" case; decide whether to further merge polygons or
+  disambiguate `MATCH_KEY`.
+- `CONFLICT_DUP_RESULT` — multiple result rows share one polygon. Usually
+  the input table has rows that should have aggregated together but didn't.
+- `CONFLICT_AMBIGUOUS` — multiple polygons AND multiple result rows under
+  the same key.
+
+Polygons that were auto-dissolved get a `DISSOLVE_COUNT` field showing how
+many source polygons merged into that feature.
 
 ## Assumptions
 

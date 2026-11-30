@@ -87,7 +87,25 @@ def year_from_df(df: pd.DataFrame) -> int:
             v = df[col].dropna()
             if len(v):
                 return int(float(v.iloc[0]))
-    raise RuntimeError("CSV has no usable 'yr' column; cannot detect year.")
+    raise RuntimeError("Input table has no usable 'yr' column; cannot detect year.")
+
+
+def read_table_as_strings(in_table) -> pd.DataFrame:
+    """Read any arcpy-addressable table (GDB table, CSV-as-table-view,
+    feature-class attribute table, standalone table) into a DataFrame with
+    every column coerced to string. Null values become ''. Column names are
+    lowercased."""
+    fields = [f.name for f in arcpy.ListFields(in_table)
+              if f.type not in ("Geometry", "OID", "Blob", "Raster")]
+    if not fields:
+        raise RuntimeError(f"Input table has no readable fields: {in_table}")
+    rows = []
+    with arcpy.da.SearchCursor(in_table, fields) as cur:
+        for row in cur:
+            rows.append(["" if v is None else str(v) for v in row])
+    df = pd.DataFrame(rows, columns=fields)
+    df.columns = [c.lower() for c in df.columns]
+    return df
 
 
 # ---------- Toolbox ----------
@@ -103,27 +121,26 @@ class MatchPrecincts:
     def __init__(self):
         self.label = "Match Precinct Results to Geometry"
         self.description = (
-            "Match a state precinct results CSV to a precinct-geometry "
-            "shapefile. Produces editable working artifacts in the project's "
-            "default GDB plus a joined deliverable FC and a match report "
-            "CSV in the year's PrecinctResults GDB."
+            "Match a state precinct results table to a precinct-geometry "
+            "feature layer. Produces editable working artifacts in the "
+            "project's default GDB plus a joined deliverable FC and a match "
+            "report CSV in the year's PrecinctResults GDB."
         )
         self.canRunInBackground = False
 
     def getParameterInfo(self):
         p_csv = arcpy.Parameter(
-            displayName="Input results CSV",
-            name="input_csv",
-            datatype="DEFile",
+            displayName="Input results table",
+            name="input_table",
+            datatype="GPTableView",
             parameterType="Required",
             direction="Input",
         )
-        p_csv.filter.list = ["csv"]
 
         p_shp = arcpy.Parameter(
-            displayName="Input precinct shapefile",
-            name="input_shp",
-            datatype="DEShapefile",
+            displayName="Input precinct feature layer",
+            name="input_features",
+            datatype="GPFeatureLayer",
             parameterType="Required",
             direction="Input",
         )
@@ -154,21 +171,21 @@ class MatchPrecincts:
     def execute(self, parameters, messages):
         arcpy.env.overwriteOutput = True
 
-        csv_path = parameters[0].valueAsText
-        shp_path = parameters[1].valueAsText
+        table_input = parameters[0].valueAsText
+        features_input = parameters[1].valueAsText
         election = parameters[2].valueAsText.upper().strip()
         refresh = bool(parameters[3].value)
 
-        # --- Read CSV (all strings, then numerics coerced) ---
-        arcpy.AddMessage(f"Reading CSV: {csv_path}")
-        df = pd.read_csv(csv_path, dtype=str).fillna("")
-        df.columns = [c.lower() for c in df.columns]
+        # --- Read input table (all strings, then numerics coerced) ---
+        arcpy.AddMessage(f"Reading input table: {table_input}")
+        df = read_table_as_strings(table_input)
 
         missing = [c for c in EXPECTED_CSV_COLUMNS if c not in df.columns]
         if missing:
             arcpy.AddWarning(
-                f"CSV missing expected columns {missing} - schema may have "
-                "drifted; proceeding but review the tool output carefully."
+                f"Input table missing expected columns {missing} - schema "
+                "may have drifted; proceeding but review the tool output "
+                "carefully."
             )
 
         year = year_from_df(df)
@@ -246,12 +263,12 @@ class MatchPrecincts:
             return
 
         # --- Validate shapefile fields ---
-        shp_fields = {f.name for f in arcpy.ListFields(shp_path)}
+        shp_fields = {f.name for f in arcpy.ListFields(features_input)}
         missing_shp = [f for f in EXPECTED_SHP_FIELDS if f not in shp_fields]
         if missing_shp:
             arcpy.AddWarning(
-                f"Shapefile missing expected fields {missing_shp} - schema "
-                "may have drifted; results may degrade."
+                f"Precinct feature layer missing expected fields "
+                f"{missing_shp} - schema may have drifted; results may degrade."
             )
 
         # --- Aggregate CSV by (fips5, norm_pname) ---
@@ -282,7 +299,7 @@ class MatchPrecincts:
         arcpy.AddMessage(f"Creating working polygon FC: {work_fc_name}")
         if arcpy.Exists(work_fc):
             arcpy.management.Delete(work_fc)
-        arcpy.management.CopyFeatures(shp_path, work_fc)
+        arcpy.management.CopyFeatures(features_input, work_fc)
 
         existing = {f.name for f in arcpy.ListFields(work_fc)}
         if "MATCH_KEY" not in existing:

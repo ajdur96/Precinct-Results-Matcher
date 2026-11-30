@@ -27,12 +27,22 @@ so result totals reconcile to the input CSV exactly.
 
 ## Install
 
-1. Clone this repo onto the machine that runs ArcGIS Pro:
-   ```
-   git clone https://github.com/ajdur96/Precinct-Results-Matcher.git
-   ```
-2. In ArcGIS Pro, open the Catalog pane, right-click **Toolboxes**,
-   **Add Toolbox**, pick `PrecinctMatching.pyt` from the cloned folder.
+Put the repo contents in any folder on the machine that runs ArcGIS Pro, then
+add the toolbox in Pro.
+
+- With git:
+  ```
+  git clone https://github.com/ajdur96/Precinct-Results-Matcher.git
+  ```
+- Without git (e.g. a VD with no git installed): download the files from
+  GitHub (Code → Download ZIP, or copy and paste `PrecinctMatching.pyt`
+  from another machine) into a folder on the VD.
+
+In ArcGIS Pro: open the Catalog pane, right-click **Toolboxes**,
+**Add Toolbox**, and pick `PrecinctMatching.pyt`.
+
+To update on a machine without git, replace the `PrecinctMatching.pyt` file
+with the newer copy.
 
 ## Use
 
@@ -40,13 +50,13 @@ Open the **Match Precinct Results to Geometry** tool:
 
 | Parameter | Description |
 | --- | --- |
-| Input results CSV | State precinct-level results CSV (standard column scheme) |
-| Input precinct shapefile | State precinct geometry shapefile |
+| Input results table | Standalone table or GDB table holding the precinct results (standard column scheme). Drag from the Contents pane. |
+| Input precinct feature layer | Feature layer of precinct geometry (shapefile, GDB FC, or layer on the map). Drag from the Contents pane. |
 | Election code | `G26` for 2026 general; year drives the output paths |
 | Refresh from edits | Leave unchecked on first run |
 
-The state code and year come from the CSV's `sta` and `yr` columns; no need to
-type them.
+The state code and year come from the input table's `sta` and `yr` columns;
+no need to type them.
 
 ### Workflow
 
@@ -77,8 +87,9 @@ type them.
 
 ## Assumptions
 
-- CSV has columns: `sta`, `yr`, `fips`, `cname`, `pname`, `vf_pname`, plus
-  result columns beginning with the election code (e.g. `g26s_rv`, `g26g_dv`).
-- Shapefile has fields: `FIPS`, `CNAME`, `PNAME`, `PR`.
+- Input table has columns: `sta`, `yr`, `fips`, `cname`, `pname`, `vf_pname`,
+  plus result columns beginning with the election code (e.g. `g26s_rv`,
+  `g26g_dv`). Column names are compared case-insensitively.
+- Input feature layer has fields: `FIPS`, `CNAME`, `PNAME`, `PR`.
 - Field names are stable across states. If any expected field is missing the
   tool logs a warning and continues.

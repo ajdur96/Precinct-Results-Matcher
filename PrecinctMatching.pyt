@@ -672,14 +672,23 @@ class MatchPrecincts:
         # Skip junk shapefile features (empty FIPS, empty PNAME). ME 2026
         # shipped with 386/898 polygons that had no attributes; without this
         # filter they'd dissolve together and inflate the ORPHAN_POLYGON count.
-        src_fields = {f.name for f in arcpy.ListFields(features_input)}
-        junk_where_parts = []
-        if "FIPS" in src_fields:
-            junk_where_parts.append(
-                "FIPS IS NOT NULL AND FIPS <> 0 AND FIPS <> ''"
-            )
-        if "PNAME" in src_fields:
-            junk_where_parts.append("PNAME IS NOT NULL AND PNAME <> ''")
+        # Build the SQL per field type -- comparing a numeric FIPS to '' fails
+        # with ERROR 000358, so we only use the string form on string fields.
+        src_field_info = {f.name: f for f in arcpy.ListFields(features_input)}
+        _NUMERIC_TYPES = {"Integer", "SmallInteger", "BigInteger",
+                          "Double", "Single", "OID"}
+
+        def _nonempty_clause(fname):
+            info = src_field_info.get(fname)
+            if info is None:
+                return None
+            delim = arcpy.AddFieldDelimiters(features_input, fname)
+            if info.type in _NUMERIC_TYPES:
+                return f"{delim} IS NOT NULL AND {delim} <> 0"
+            return f"{delim} IS NOT NULL AND {delim} <> ''"
+
+        junk_where_parts = [c for c in (_nonempty_clause("FIPS"),
+                                        _nonempty_clause("PNAME")) if c]
         junk_where = " AND ".join(junk_where_parts)
 
         filter_layer = "_src_valid_rows"
@@ -689,22 +698,32 @@ class MatchPrecincts:
         except Exception:
             pass
         n_src_total = int(arcpy.management.GetCount(features_input)[0])
+        filtered_copied = False
         if junk_where:
-            arcpy.management.MakeFeatureLayer(
-                features_input, filter_layer, where_clause=junk_where
-            )
-            n_kept = int(arcpy.management.GetCount(filter_layer)[0])
-            if n_kept < n_src_total:
-                arcpy.AddMessage(
-                    f"Filtered source: {n_src_total} -> {n_kept} features "
-                    f"({n_src_total - n_kept} with empty FIPS / PNAME dropped)."
-                )
-            arcpy.management.CopyFeatures(filter_layer, pre_dissolve)
             try:
-                arcpy.management.Delete(filter_layer)
-            except Exception:
-                pass
-        else:
+                arcpy.management.MakeFeatureLayer(
+                    features_input, filter_layer, where_clause=junk_where
+                )
+                n_kept = int(arcpy.management.GetCount(filter_layer)[0])
+                if n_kept < n_src_total:
+                    arcpy.AddMessage(
+                        f"Filtered source: {n_src_total} -> {n_kept} features "
+                        f"({n_src_total - n_kept} with empty FIPS / PNAME "
+                        "dropped)."
+                    )
+                arcpy.management.CopyFeatures(filter_layer, pre_dissolve)
+                filtered_copied = True
+                try:
+                    arcpy.management.Delete(filter_layer)
+                except Exception:
+                    pass
+            except arcpy.ExecuteError as e:
+                arcpy.AddWarning(
+                    f"Junk-feature filter failed ({e}); copying all source "
+                    "features unfiltered. Expect extra ORPHAN_POLYGONs if the "
+                    "source contains attribute-empty rows."
+                )
+        if not filtered_copied:
             arcpy.management.CopyFeatures(features_input, pre_dissolve)
 
         pre_fields = {f.name for f in arcpy.ListFields(pre_dissolve)}

@@ -124,6 +124,75 @@ def read_table_as_strings(in_table) -> pd.DataFrame:
     return df
 
 
+def add_fields_safe(table, batch):
+    """Add many fields to a table, batched when possible, with per-field
+    fallback. Logs and skips fields that already exist or fail individually
+    instead of failing the whole run (ERROR 000852 "Cannot add field ..." is
+    often a schema-lock artifact from an attribute-table view still open in
+    Pro from a prior run, not a real problem with the field)."""
+    if not batch:
+        return
+    try:
+        arcpy.management.AddFields(table, batch)
+        return
+    except Exception as e:
+        arcpy.AddWarning(
+            f"Batch AddFields on {os.path.basename(str(table))} failed ({e}); "
+            "falling back to per-field adds. If this happens often, close any "
+            "open attribute-table views of the working outputs in Pro before "
+            "re-running."
+        )
+
+    existing = {f.name.upper() for f in arcpy.ListFields(table)}
+    for fld in batch:
+        name = fld[0]
+        ftype = fld[1]
+        if name.upper() in existing:
+            continue
+        length = None
+        if ftype == "TEXT" and len(fld) > 3 and fld[3]:
+            length = fld[3]
+        try:
+            if length is not None:
+                arcpy.management.AddField(table, name, ftype, field_length=length)
+            else:
+                arcpy.management.AddField(table, name, ftype)
+        except Exception as fe:
+            arcpy.AddWarning(f"  Skipping field {name}: {fe}")
+
+
+def release_dataset(path, active_map=None):
+    """Try to release Pro's grip on an existing dataset before deleting /
+    recreating it: remove any layers/tables pointing at it, then clear the
+    workspace cache so a stale lock from an earlier run doesn't block AddFields."""
+    name = os.path.basename(str(path)).lower()
+    workspace = os.path.dirname(str(path))
+    if active_map is not None:
+        try:
+            for lyr in list(active_map.listLayers()):
+                if lyr.name.lower() == name:
+                    try:
+                        active_map.removeLayer(lyr)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            for tbl in list(active_map.listTables()):
+                if tbl.name.lower() == name:
+                    try:
+                        active_map.removeTable(tbl)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    if workspace:
+        try:
+            arcpy.management.ClearWorkspaceCache(workspace)
+        except Exception:
+            pass
+
+
 def classify_status(key: str, poly_count: int, res_count: int) -> str:
     """Map (polygon-count, result-count) under a MATCH_KEY to a status label."""
     if not key:
@@ -246,6 +315,9 @@ class MatchPrecincts:
         prefix = election.lower()
         result_cols = [c for c in df.columns
                        if c.startswith(prefix) and c not in EXPECTED_CSV_COLUMNS]
+        # Dedupe while preserving order (defensive: duplicate columns in the
+        # source table would otherwise cause AddFields to fail on the repeat)
+        result_cols = list(dict.fromkeys(result_cols))
         if not result_cols:
             raise RuntimeError(
                 f"No result columns in table start with '{prefix}'."
@@ -351,8 +423,7 @@ class MatchPrecincts:
             new_fields.append(["BASE_PNAME", "TEXT", None, 100])
         if "BASE_PR" not in pre_fields:
             new_fields.append(["BASE_PR", "TEXT", None, 100])
-        if new_fields:
-            arcpy.management.AddFields(pre_dissolve, new_fields)
+        add_fields_safe(pre_dissolve, new_fields)
 
         upd_fields = ["FIPS"]
         if has_pname:
@@ -377,8 +448,10 @@ class MatchPrecincts:
 
         # --- Dissolve on (FIPS, BASE_PNAME, BASE_PR) ---
         arcpy.AddMessage("Dissolving stacked / ballot-style polygons...")
+        release_dataset(work_fc, active_map)
         if arcpy.Exists(work_fc):
             arcpy.management.Delete(work_fc)
+        release_dataset(work_fc, active_map)
 
         oid_fld = arcpy.Describe(pre_dissolve).OIDFieldName
         stat_fields = []
@@ -431,8 +504,7 @@ class MatchPrecincts:
             add_batch.append(["MATCH_KEY", "TEXT", None, MATCH_KEY_LEN])
         if "MATCH_STATUS" not in work_fields:
             add_batch.append(["MATCH_STATUS", "TEXT", None, 25])
-        if add_batch:
-            arcpy.management.AddFields(work_fc, add_batch)
+        add_fields_safe(work_fc, add_batch)
 
         # --- Two-pass matching ---
         poly_rows = []
@@ -511,8 +583,10 @@ class MatchPrecincts:
 
         # --- Create working results table ---
         arcpy.AddMessage(f"Creating working results table: {work_tbl_name}")
+        release_dataset(work_tbl, active_map)
         if arcpy.Exists(work_tbl):
             arcpy.management.Delete(work_tbl)
+        release_dataset(work_tbl, active_map)
         arcpy.management.CreateTable(default_gdb, work_tbl_name)
 
         id_fields = [
@@ -526,7 +600,7 @@ class MatchPrecincts:
             ["SPLIT_COUNT", "SHORT"],
         ]
         batch_add = id_fields + [[c.upper(), "LONG"] for c in result_cols]
-        arcpy.management.AddFields(work_tbl, batch_add)
+        add_fields_safe(work_tbl, batch_add)
 
         ins_fields = (
             ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
@@ -638,8 +712,7 @@ class MatchPrecincts:
         ):
             if name not in existing:
                 hint_fields.append([name, "TEXT", None, length])
-        if hint_fields:
-            arcpy.management.AddFields(work_fc, hint_fields)
+        add_fields_safe(work_fc, hint_fields)
 
         prior_fields_present = {f.name for f in arcpy.ListFields(prior_input)}
         if "PNAME" not in prior_fields_present and "PR" not in prior_fields_present:

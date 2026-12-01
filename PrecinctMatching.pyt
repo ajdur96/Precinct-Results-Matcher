@@ -17,8 +17,8 @@ Outputs:
     - Working results standalone table in the default GDB
         ({STATE}_{YEAR}_WorkingResults)
     - Joined deliverable FC in R:\\PrecinctDev{YEAR}\\Results\\PrecinctResults{YEAR}.gdb
-        ({STATE}_{YEAR}_Precincts)  -- results joined on MATCHED rows only;
-        conflict / orphan polygons get null result columns.
+        ({STATE}_{YEAR}_PrecinctResults)  -- results joined on MATCHED rows
+        only; conflict / orphan polygons get null result columns.
     - Match report CSV at R:\\PrecinctDev{YEAR}\\Results\\{STATE}_{YEAR}_MatchReport.csv
         -- one row per result record + one row per orphan polygon. Sum of
         result columns across rows whose MATCH_STATUS != 'ORPHAN_POLYGON'
@@ -68,6 +68,16 @@ def norm_pname(s) -> str:
 
 
 _BALLOT_SUFFIX_RE = re.compile(r"-[A-Z]{2}$")
+_SUBPRECINCT_SUFFIX_RE = re.compile(r"\s+\d+-\d+.*$")
+_TOWN_SUFFIX_RES = [
+    re.compile(r"\s+TOWNSHIP$"),
+    re.compile(r"\s+TWP$"),
+    re.compile(r"\s+UNORGANIZED$"),
+    re.compile(r"\s+UT$"),
+    re.compile(r"\s+PLANTATION$"),
+    re.compile(r"\s+PLT$"),
+    re.compile(r"\s+GORE$"),
+]
 
 
 def strip_ballot_suffix(s: str) -> str:
@@ -75,6 +85,100 @@ def strip_ballot_suffix(s: str) -> str:
     norm_pname. This folds ballot-style splits like 14-00-FG, 14-00-LP,
     14-00-RR down to a common base 14-00."""
     return _BALLOT_SUFFIX_RE.sub("", s)
+
+
+def name_variants(raw, source_label):
+    """Return a list of (normalized_variant, variant_source_label) tuples
+    for a raw precinct / town name. The first entry is the canonical base
+    key (norm + ballot-suffix strip); subsequent entries are alt forms that
+    extend matching for town-reporting states:
+
+      * `<source>`          - canonical base (highest-priority candidate)
+      * `<source>_nosubp`   - strips a trailing " N-N" sub-precinct suffix
+                              ("LEWISTON 1-1" -> "LEWISTON")
+      * `<source>_nosuffix` - strips common town suffixes
+                              (TOWNSHIP, TWP, UNORGANIZED, UT, PLANTATION,
+                              PLT, GORE)
+      * `<source>_firstseg` - first dash-segment of a non-numeric compound
+                              name ("ALBION-UNITY" -> "ALBION")
+    """
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return []
+    n = strip_ballot_suffix(norm_pname(raw))
+    if not n:
+        return []
+    out = [(n, source_label)]
+    seen = {n}
+
+    m = _SUBPRECINCT_SUFFIX_RE.sub("", n).strip()
+    if m and m != n and m not in seen:
+        out.append((m, f"{source_label}_nosubp"))
+        seen.add(m)
+
+    for rx in _TOWN_SUFFIX_RES:
+        m = rx.sub("", n).strip()
+        if m and m != n and m not in seen:
+            out.append((m, f"{source_label}_nosuffix"))
+            seen.add(m)
+            break
+
+    if "-" in n:
+        first = n.split("-")[0].strip()
+        if first and not first.isdigit() and first not in seen:
+            out.append((first, f"{source_label}_firstseg"))
+            seen.add(first)
+
+    return out
+
+
+_PRIMARY_SOURCE_LABELS = {"pname", "pr", "vf_pname", "tname"}
+
+
+def _edge_strength(poly_src: str, csv_src: str) -> int:
+    """Rank an edge between a polygon candidate and a result candidate.
+    Higher wins in augmenting-path order."""
+    poly_primary = poly_src in _PRIMARY_SOURCE_LABELS
+    csv_primary = csv_src in _PRIMARY_SOURCE_LABELS
+    if poly_primary and csv_primary:
+        # Same-field match (e.g. pname<->pname) is stronger than cross-field.
+        if poly_src == csv_src or {poly_src, csv_src} == {"pname", "tname"}:
+            return 10
+        return 8
+    if poly_primary or csv_primary:
+        return 5
+    return 2  # both from alt-variants (stripped forms)
+
+
+def prior_result_column_filter(prior_input, current_election):
+    """If a prior-election feature layer is supplied, extract its result
+    columns (those starting with G<yy>) and translate them to current-year
+    equivalents. Returns a set of lowercase current-year column names to
+    retain, or None if nothing matched (no filter applied)."""
+    if not prior_input:
+        return None
+    try:
+        prior_fields = [f.name for f in arcpy.ListFields(prior_input)]
+    except Exception:
+        return None
+    year_rx = re.compile(r"^G(\d{2})", re.IGNORECASE)
+    prior_yy = None
+    for fname in prior_fields:
+        m = year_rx.match(fname)
+        if m:
+            prior_yy = m.group(1)
+            break
+    if not prior_yy:
+        return None
+    current_yy = re.sub(r"[A-Z]+", "", current_election.upper())
+    if not current_yy:
+        return None
+    keep = set()
+    prefix_up = f"G{prior_yy}".upper()
+    for fname in prior_fields:
+        if fname.upper().startswith(prefix_up):
+            suffix = fname[len(prefix_up):]
+            keep.add(f"G{current_yy}{suffix}".lower())
+    return keep or None
 
 
 def fips5(v) -> str:
@@ -194,42 +298,38 @@ def release_dataset(path, active_map=None):
 
 
 def max_bipartite_match_weighted(poly_rows, agg_df):
-    """Max-cardinality bipartite match between polygons and aggregated result
-    rows. Each side exposes multiple candidate keys (polygon: base-PNAME,
-    base-PR; result row: MATCH_KEY from pname, ALT_KEY from vf_pname). Edges
-    exist wherever any candidate keys intersect; stronger edges (same-field
-    on both sides) are preferred in augmenting-path exploration.
+    """Max-cardinality bipartite match between polygons and aggregated
+    result rows. Each side exposes a list of candidate (key, source_label)
+    tuples in `candidates`; edges exist wherever any key matches. Stronger
+    edges (both primary sources, same-field) are preferred in the
+    augmenting-path exploration.
 
-    Returns a tuple (poly_key, res_key, match_pairs) where:
+    Required fields on inputs:
+      * poly_rows: list of dicts with 'oid', 'candidates' (list of (key, src)),
+        and 'fallback_key' (string used as orphan MATCH_KEY).
+      * agg_df: DataFrame with 'CANDIDATES' column (list of (key, src)) and
+        'MATCH_KEY' (orphan fallback key for unmatched result rows).
+
+    Returns (poly_key, res_key, match_pairs):
       * poly_key    - dict {oid: assigned MATCH_KEY}
       * res_key     - dict {agg_idx: assigned MATCH_KEY}
       * match_pairs - dict {oid: (agg_idx, key_used)}
     """
-    csv_by_key = defaultdict(list)  # key -> list of (agg_idx, "pname"|"vf_pname")
+    csv_by_key = defaultdict(list)  # key -> list of (agg_idx, src_label)
     for idx, row in agg_df.iterrows():
-        mk = row["MATCH_KEY"]
-        ak = row["ALT_KEY"]
-        if mk:
-            csv_by_key[mk].append((idx, "pname"))
-        if ak and ak != mk:
-            csv_by_key[ak].append((idx, "vf_pname"))
+        for k, src in row.get("CANDIDATES", []) or []:
+            if k:
+                csv_by_key[k].append((idx, src))
 
-    poly_adj = {}  # oid -> list of (agg_idx, strength, key_used) sorted strongest-first
+    poly_adj = {}  # oid -> list of (agg_idx, strength, key_used) strongest-first
     for p in poly_rows:
         oid = p["oid"]
         neighbors = {}  # agg_idx -> (strength, key_used)
-        for poly_src, poly_k in (("pname", p["pname_key"]), ("pr", p["pr_key"])):
+        for poly_k, poly_src in p.get("candidates", []) or []:
             if not poly_k:
                 continue
             for agg_idx, csv_src in csv_by_key.get(poly_k, []):
-                if poly_src == "pname" and csv_src == "pname":
-                    strength = 3  # both sides' PNAME agree
-                elif poly_src == "pname" and csv_src == "vf_pname":
-                    strength = 2
-                elif poly_src == "pr" and csv_src == "pname":
-                    strength = 2
-                else:
-                    strength = 1  # PR to VF_PNAME
+                strength = _edge_strength(poly_src, csv_src)
                 prev = neighbors.get(agg_idx)
                 if prev is None or prev[0] < strength:
                     neighbors[agg_idx] = (strength, poly_k)
@@ -253,7 +353,6 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
                 return True
         return False
 
-    # Process the most-constrained polygons first for better greedy behaviour
     poly_order = sorted(
         poly_adj.keys(),
         key=lambda oid: (len(poly_adj[oid]), oid),
@@ -268,7 +367,7 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
         if oid in match_p2c:
             poly_key[oid] = match_p2c[oid][1]
         else:
-            poly_key[oid] = p["pname_key"] or p["pr_key"] or ""
+            poly_key[oid] = p.get("fallback_key", "") or ""
 
     res_key = {}
     for idx, row in agg_df.iterrows():
@@ -410,6 +509,27 @@ class MatchPrecincts:
                 f"No result columns in table start with '{prefix}'."
             )
         arcpy.AddMessage(f"Result columns detected: {len(result_cols)}")
+
+        # Narrow retained columns to those that the prior-election FC also
+        # carried (year-translated): keeps the deliverable schema consistent
+        # across elections and drops ballot-question columns the team never
+        # publishes. No-op when no prior shapefile is supplied or when its
+        # schema doesn't look like a result FC.
+        keep_from_prior = prior_result_column_filter(prior_input, election)
+        if keep_from_prior:
+            before = len(result_cols)
+            result_cols = [c for c in result_cols if c.lower() in keep_from_prior]
+            arcpy.AddMessage(
+                f"Prior-election column filter: {before} -> {len(result_cols)} "
+                f"result columns retained."
+            )
+            if not result_cols:
+                raise RuntimeError(
+                    "Prior-election column filter removed every result column. "
+                    "Check that the previous shapefile's G<yy>* fields line up "
+                    "with the current election code."
+                )
+
         for c in result_cols:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
 
@@ -442,7 +562,7 @@ class MatchPrecincts:
 
         work_fc_name = f"{state}_{year}_WorkingPrecincts"
         work_tbl_name = f"{state}_{year}_WorkingResults"
-        joined_fc_name = f"{state}_{year}_Precincts"
+        joined_fc_name = f"{state}_{year}_PrecinctResults"
 
         work_fc = os.path.join(default_gdb, work_fc_name)
         work_tbl = os.path.join(default_gdb, work_tbl_name)
@@ -464,34 +584,83 @@ class MatchPrecincts:
                 f"{missing_shp} - schema may have drifted; results may degrade."
             )
 
-        # --- Aggregate input table by (fips5, norm_pname) ---
+        # --- Aggregate input table by (fips5, aggregation_name) ---
+        # For precinct-reporting states aggregation_name = norm(pname).
+        # For town-reporting states (ME) tname is populated and is the real
+        # town identifier; fall back to it when pname is blank. This collapses
+        # sub-precincts like "LEWISTON 1-1", "LEWISTON 2-1", "LEWISTON" (blank
+        # pname, tname = LEWISTON) into one row per town.
+        has_tname = "tname" in df.columns
         df["_fips5"] = df["fips"].apply(fips5)
-        df["_npname"] = df["pname"].apply(norm_pname)
-        df = df[(df["_fips5"] != "") & (df["_npname"] != "")].copy()
+        if has_tname:
+            df["_agg_name"] = df.apply(
+                lambda r: r["tname"] if str(r.get("tname", "")).strip()
+                else r["pname"],
+                axis=1,
+            )
+        else:
+            df["_agg_name"] = df["pname"]
+        df["_nagg"] = df["_agg_name"].apply(norm_pname)
+        df = df[(df["_fips5"] != "") & (df["_nagg"] != "")].copy()
 
-        grouped = df.groupby(["_fips5", "_npname"], as_index=False)
+        grouped = df.groupby(["_fips5", "_nagg"], as_index=False)
         sums = grouped[result_cols].sum()
-        ids = grouped.agg(
-            STA=("sta", "first"),
-            CNAME=("cname", "first"),
-            PNAME=("pname", "first"),
-            VF_PNAME=("vf_pname", "first"),
-            SPLIT_COUNT=("pname", "size"),
-        )
-        agg = pd.merge(ids, sums, on=["_fips5", "_npname"])
+        id_aggs = {
+            "STA": ("sta", "first"),
+            "CNAME": ("cname", "first"),
+            "PNAME": ("pname", "first"),
+            "VF_PNAME": ("vf_pname", "first"),
+            "SPLIT_COUNT": ("_nagg", "size"),
+        }
+        if has_tname:
+            id_aggs["TNAME"] = ("tname", "first")
+        ids = grouped.agg(**id_aggs)
+        agg = pd.merge(ids, sums, on=["_fips5", "_nagg"])
         agg = agg.rename(columns={"_fips5": "FIPS"})
-        agg["MATCH_KEY"] = agg["FIPS"] + "|" + agg["_npname"]
-        # alt key from vf_pname (same post-strip form as match key)
+        agg["MATCH_KEY"] = agg["FIPS"] + "|" + agg["_nagg"].apply(
+            strip_ballot_suffix
+        )
+
+        # Build CSV candidate list per row: primary from the chosen agg name,
+        # plus variants from pname / vf_pname / tname so matching can reach
+        # town-suffix-stripped or sub-precinct-stripped polygon keys.
+        def _row_candidates(row):
+            fips = row["FIPS"]
+            cands = []
+            seen = set()
+
+            def add_variants(raw, label):
+                for variant_str, variant_src in name_variants(raw, label):
+                    k = f"{fips}|{variant_str}" if fips and variant_str else ""
+                    if k and k not in seen:
+                        cands.append((k, variant_src))
+                        seen.add(k)
+
+            # Primary comes from whichever agg_name was used -- that's what
+            # MATCH_KEY is built on, so register it as source "pname" so it
+            # carries primary-weight strength during matching.
+            add_variants(row["TNAME"] if has_tname and str(
+                row.get("TNAME", "")).strip() else row["PNAME"], "pname")
+            add_variants(row.get("VF_PNAME", ""), "vf_pname")
+            if has_tname:
+                add_variants(row.get("TNAME", ""), "tname")
+                add_variants(row.get("PNAME", ""), "pname_alt")
+            return cands
+
+        agg["CANDIDATES"] = agg.apply(_row_candidates, axis=1)
+        # Keep ALT_KEY populated for refresh-mode compatibility (unused in v4
+        # matching, but write_report / older pathways may still read it).
         agg["ALT_KEY"] = agg.apply(
             lambda r: base_key(r["FIPS"], r["VF_PNAME"]) if r["VF_PNAME"] else "",
             axis=1,
         )
         agg.loc[agg["ALT_KEY"] == agg["MATCH_KEY"], "ALT_KEY"] = ""
-        agg = agg.drop(columns=["_npname"])
+        agg = agg.drop(columns=["_nagg"])
 
         arcpy.AddMessage(
             f"Aggregated input: {len(df)} rows -> {len(agg)} precinct records "
-            f"({(agg['SPLIT_COUNT'] > 1).sum()} collapsed splits)."
+            f"({(agg['SPLIT_COUNT'] > 1).sum()} collapsed splits; "
+            f"aggregated on {'tname' if has_tname else 'pname'})."
         )
 
         # --- Dissolve step: build pre-dissolve FC with BASE_PNAME / BASE_PR ---
@@ -499,7 +668,44 @@ class MatchPrecincts:
         pre_dissolve = os.path.join(default_gdb, pre_dissolve_name)
         if arcpy.Exists(pre_dissolve):
             arcpy.management.Delete(pre_dissolve)
-        arcpy.management.CopyFeatures(features_input, pre_dissolve)
+
+        # Skip junk shapefile features (empty FIPS, empty PNAME). ME 2026
+        # shipped with 386/898 polygons that had no attributes; without this
+        # filter they'd dissolve together and inflate the ORPHAN_POLYGON count.
+        src_fields = {f.name for f in arcpy.ListFields(features_input)}
+        junk_where_parts = []
+        if "FIPS" in src_fields:
+            junk_where_parts.append(
+                "FIPS IS NOT NULL AND FIPS <> 0 AND FIPS <> ''"
+            )
+        if "PNAME" in src_fields:
+            junk_where_parts.append("PNAME IS NOT NULL AND PNAME <> ''")
+        junk_where = " AND ".join(junk_where_parts)
+
+        filter_layer = "_src_valid_rows"
+        try:
+            if arcpy.Exists(filter_layer):
+                arcpy.management.Delete(filter_layer)
+        except Exception:
+            pass
+        n_src_total = int(arcpy.management.GetCount(features_input)[0])
+        if junk_where:
+            arcpy.management.MakeFeatureLayer(
+                features_input, filter_layer, where_clause=junk_where
+            )
+            n_kept = int(arcpy.management.GetCount(filter_layer)[0])
+            if n_kept < n_src_total:
+                arcpy.AddMessage(
+                    f"Filtered source: {n_src_total} -> {n_kept} features "
+                    f"({n_src_total - n_kept} with empty FIPS / PNAME dropped)."
+                )
+            arcpy.management.CopyFeatures(filter_layer, pre_dissolve)
+            try:
+                arcpy.management.Delete(filter_layer)
+            except Exception:
+                pass
+        else:
+            arcpy.management.CopyFeatures(features_input, pre_dissolve)
 
         pre_fields = {f.name for f in arcpy.ListFields(pre_dissolve)}
         has_pname = "PNAME" in pre_fields
@@ -596,24 +802,48 @@ class MatchPrecincts:
         add_fields_safe(work_fc, add_batch)
 
         # --- Max-weight bipartite matching ---
+        # Read PNAME/PR too so we can build full variant sets per polygon;
+        # BASE_PNAME / BASE_PR remain the canonical primary keys.
+        work_fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        cursor_fields = ["OID@", "FIPS", "BASE_PNAME", "BASE_PR"]
+        if "PNAME" in work_fc_fields:
+            cursor_fields.append("PNAME")
+        if "PR" in work_fc_fields:
+            cursor_fields.append("PR")
+
         poly_rows = []
-        with arcpy.da.SearchCursor(
-                work_fc, ["OID@", "FIPS", "BASE_PNAME", "BASE_PR"]) as cur:
-            for oid, f, bp, br in cur:
-                f5 = fips5(f)
+        with arcpy.da.SearchCursor(work_fc, cursor_fields) as cur:
+            for row in cur:
+                d = dict(zip(cursor_fields, row))
+                f5 = fips5(d["FIPS"])
+                pname_key = f"{f5}|{d['BASE_PNAME']}" if d.get("BASE_PNAME") else ""
+                pr_key = f"{f5}|{d['BASE_PR']}" if d.get("BASE_PR") else ""
+
+                # Build full variant candidates from PNAME and PR
+                cands = []
+                seen = set()
+                for v_str, v_src in (name_variants(d.get("PNAME"), "pname")
+                                     + name_variants(d.get("PR"), "pr")):
+                    k = f"{f5}|{v_str}" if f5 and v_str else ""
+                    if k and k not in seen:
+                        cands.append((k, v_src))
+                        seen.add(k)
+
                 poly_rows.append({
-                    "oid": oid,
-                    "pname_key": f"{f5}|{bp}" if bp else "",
-                    "pr_key": f"{f5}|{br}" if br else "",
+                    "oid": d["OID@"],
+                    "candidates": cands,
+                    "fallback_key": pname_key or pr_key or "",
+                    "pname_key": pname_key,
+                    "pr_key": pr_key,
                 })
 
         poly_key, res_key, match_pairs = max_bipartite_match_weighted(
             poly_rows, agg
         )
 
-        # PNAME <> PR mismatch flag per polygon (true when the two candidate
-        # keys disagree on the same polygon -- a signal of data inconsistency
-        # in the source shapefile).
+        # PNAME <> PR mismatch flag per polygon (true when the two canonical
+        # base keys disagree on the same polygon -- a signal of data
+        # inconsistency in the source shapefile).
         pname_pr_mismatch = {}
         for p in poly_rows:
             pname_pr_mismatch[p["oid"]] = (

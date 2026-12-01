@@ -15,12 +15,15 @@ for a state, the tool:
    ballot-style splits (e.g. `14-0-FG`, `14-0-LP`, `14-0-RR`) collapse to a
    single feature.
 3. Auto-matches each result row to a polygon with a max-cardinality
-   bipartite match: each polygon exposes two candidate keys (base PNAME and
-   base PR), each result row exposes two (`pname` and `vf_pname`-derived),
-   and the algorithm finds the pairing that matches the most pairs overall.
-   Stronger edges (same-field on both sides) are preferred so natural
-   PNAME↔PNAME matches land first, with PR used as the disambiguator for
-   polygons where PNAME creates a collision.
+   bipartite match. Each polygon exposes multiple candidate keys (base
+   PNAME, base PR, plus alt forms: sub-precinct-stripped, town-suffix-
+   stripped, first-dash-segment); each result row exposes the same kinds of
+   variants from its `pname`, `vf_pname`, and `tname` (where present). The
+   algorithm finds the pairing that matches the most pairs overall, with
+   strongest-source edges preferred — natural PNAME↔PNAME matches land
+   first, PR disambiguates PNAME collisions, and the stripped-form alts
+   serve as last-resort fallbacks for town-reporting states where
+   conventions drift (e.g. `ALBANY TWP` ↔ `ALBANY TOWNSHIP`).
 4. Writes editable working artifacts (polygon FC + results table) to the Pro
    project's default GDB, each stamped with `MATCH_KEY` and `MATCH_STATUS`.
 5. Writes the joined deliverable feature class to
@@ -66,7 +69,7 @@ Open the **Match Precinct Results to Geometry** tool:
 | Input precinct feature layer | Feature layer of precinct geometry (shapefile, GDB FC, or layer on the map). Drag from the Contents pane. |
 | Election code | `G26` for 2026 general; year drives the output paths |
 | Refresh from edits | Leave unchecked on first run |
-| Previous matched precincts (optional) | Prior-election matched-results feature layer (e.g. `WY_2024_Results`). When supplied, adds prior-year context to help resolve orphans without changing auto-match assignments. |
+| Previous matched precincts (optional) | Prior-election matched-results feature layer (e.g. `WY_2024_Results`). When supplied, adds prior-year context to help resolve orphans without changing auto-match assignments, **and** narrows the retained result-column schema to match the prior FC's (year-translated) so the deliverable schema stays stable across elections. |
 
 The state code and year come from the input table's `sta` and `yr` columns;
 no need to type them.
@@ -87,7 +90,7 @@ no need to type them.
 | --- | --- |
 | `{defaultGDB}\{STATE}_{YR}_WorkingPrecincts` | Polygon FC, editable, with `MATCH_KEY` and `MATCH_STATUS` |
 | `{defaultGDB}\{STATE}_{YR}_WorkingResults` | Results table, editable, same stamp fields |
-| `R:\PrecinctDev{YR}\Results\PrecinctResults{YR}.gdb\{STATE}_{YR}_Precincts` | Joined deliverable feature class |
+| `R:\PrecinctDev{YR}\Results\PrecinctResults{YR}.gdb\{STATE}_{YR}_PrecinctResults` | Joined deliverable feature class |
 | `R:\PrecinctDev{YR}\Results\{STATE}_{YR}_MatchReport.csv` | Per-row reconciliation report |
 
 ### `MATCH_STATUS` values

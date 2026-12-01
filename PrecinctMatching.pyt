@@ -193,6 +193,93 @@ def release_dataset(path, active_map=None):
             pass
 
 
+def max_bipartite_match_weighted(poly_rows, agg_df):
+    """Max-cardinality bipartite match between polygons and aggregated result
+    rows. Each side exposes multiple candidate keys (polygon: base-PNAME,
+    base-PR; result row: MATCH_KEY from pname, ALT_KEY from vf_pname). Edges
+    exist wherever any candidate keys intersect; stronger edges (same-field
+    on both sides) are preferred in augmenting-path exploration.
+
+    Returns a tuple (poly_key, res_key, match_pairs) where:
+      * poly_key    - dict {oid: assigned MATCH_KEY}
+      * res_key     - dict {agg_idx: assigned MATCH_KEY}
+      * match_pairs - dict {oid: (agg_idx, key_used)}
+    """
+    csv_by_key = defaultdict(list)  # key -> list of (agg_idx, "pname"|"vf_pname")
+    for idx, row in agg_df.iterrows():
+        mk = row["MATCH_KEY"]
+        ak = row["ALT_KEY"]
+        if mk:
+            csv_by_key[mk].append((idx, "pname"))
+        if ak and ak != mk:
+            csv_by_key[ak].append((idx, "vf_pname"))
+
+    poly_adj = {}  # oid -> list of (agg_idx, strength, key_used) sorted strongest-first
+    for p in poly_rows:
+        oid = p["oid"]
+        neighbors = {}  # agg_idx -> (strength, key_used)
+        for poly_src, poly_k in (("pname", p["pname_key"]), ("pr", p["pr_key"])):
+            if not poly_k:
+                continue
+            for agg_idx, csv_src in csv_by_key.get(poly_k, []):
+                if poly_src == "pname" and csv_src == "pname":
+                    strength = 3  # both sides' PNAME agree
+                elif poly_src == "pname" and csv_src == "vf_pname":
+                    strength = 2
+                elif poly_src == "pr" and csv_src == "pname":
+                    strength = 2
+                else:
+                    strength = 1  # PR to VF_PNAME
+                prev = neighbors.get(agg_idx)
+                if prev is None or prev[0] < strength:
+                    neighbors[agg_idx] = (strength, poly_k)
+        poly_adj[oid] = sorted(
+            ((c, s, k) for c, (s, k) in neighbors.items()),
+            key=lambda t: -t[1],
+        )
+
+    match_p2c = {}  # oid -> (agg_idx, key_used)
+    match_c2p = {}  # agg_idx -> oid
+
+    def try_augment(oid, visited):
+        for agg_idx, _s, key_used in poly_adj.get(oid, ()):
+            if agg_idx in visited:
+                continue
+            visited.add(agg_idx)
+            if (agg_idx not in match_c2p
+                    or try_augment(match_c2p[agg_idx], visited)):
+                match_p2c[oid] = (agg_idx, key_used)
+                match_c2p[agg_idx] = oid
+                return True
+        return False
+
+    # Process the most-constrained polygons first for better greedy behaviour
+    poly_order = sorted(
+        poly_adj.keys(),
+        key=lambda oid: (len(poly_adj[oid]), oid),
+    )
+    for oid in poly_order:
+        if oid not in match_p2c:
+            try_augment(oid, set())
+
+    poly_key = {}
+    for p in poly_rows:
+        oid = p["oid"]
+        if oid in match_p2c:
+            poly_key[oid] = match_p2c[oid][1]
+        else:
+            poly_key[oid] = p["pname_key"] or p["pr_key"] or ""
+
+    res_key = {}
+    for idx, row in agg_df.iterrows():
+        if idx in match_c2p:
+            res_key[idx] = match_p2c[match_c2p[idx]][1]
+        else:
+            res_key[idx] = row["MATCH_KEY"]
+
+    return poly_key, res_key, match_p2c
+
+
 def classify_status(key: str, poly_count: int, res_count: int) -> str:
     """Map (polygon-count, result-count) under a MATCH_KEY to a status label."""
     if not key:
@@ -497,16 +584,18 @@ class MatchPrecincts:
             f"({n_pre - n_post} merged away)."
         )
 
-        # Add MATCH_KEY / MATCH_STATUS
+        # Add MATCH_KEY / MATCH_STATUS / PNAME_PR_MISMATCH
         work_fields = {f.name for f in arcpy.ListFields(work_fc)}
         add_batch = []
         if "MATCH_KEY" not in work_fields:
             add_batch.append(["MATCH_KEY", "TEXT", None, MATCH_KEY_LEN])
         if "MATCH_STATUS" not in work_fields:
             add_batch.append(["MATCH_STATUS", "TEXT", None, 25])
+        if "PNAME_PR_MISMATCH" not in work_fields:
+            add_batch.append(["PNAME_PR_MISMATCH", "SHORT"])
         add_fields_safe(work_fc, add_batch)
 
-        # --- Two-pass matching ---
+        # --- Max-weight bipartite matching ---
         poly_rows = []
         with arcpy.da.SearchCursor(
                 work_fc, ["OID@", "FIPS", "BASE_PNAME", "BASE_PR"]) as cur:
@@ -518,42 +607,19 @@ class MatchPrecincts:
                     "pr_key": f"{f5}|{br}" if br else "",
                 })
 
-        csv_pname_keys = set(k for k in agg["MATCH_KEY"] if k)
-        csv_alt_keys = set(k for k in agg["ALT_KEY"] if k)
-        csv_any_keys = csv_pname_keys | csv_alt_keys
+        poly_key, res_key, match_pairs = max_bipartite_match_weighted(
+            poly_rows, agg
+        )
 
-        # Pass 1: polygons whose BASE_PNAME matches an input-table key
-        poly_pname_matched = set()
+        # PNAME <> PR mismatch flag per polygon (true when the two candidate
+        # keys disagree on the same polygon -- a signal of data inconsistency
+        # in the source shapefile).
+        pname_pr_mismatch = {}
         for p in poly_rows:
-            if p["pname_key"] and p["pname_key"] in csv_any_keys:
-                poly_pname_matched.add(p["pname_key"])
-
-        poly_key = {}
-        for p in poly_rows:
-            if p["pname_key"] and p["pname_key"] in csv_any_keys:
-                poly_key[p["oid"]] = p["pname_key"]
-            elif (p["pr_key"]
-                  and p["pr_key"] in csv_any_keys
-                  and p["pr_key"] not in poly_pname_matched):
-                # Pass 2: PR fallback, only if the key isn't claimed by another polygon's PNAME
-                poly_key[p["oid"]] = p["pr_key"]
-            else:
-                # Fallback for display when unmatched
-                poly_key[p["oid"]] = p["pname_key"] or p["pr_key"] or ""
-
-        poly_keys_in_use = set(k for k in poly_key.values() if k)
-
-        # Result side picks the same key its matched polygon(s) picked
-        res_key = {}
-        for idx, row in agg.iterrows():
-            mk = row["MATCH_KEY"]
-            ak = row["ALT_KEY"]
-            if mk and mk in poly_keys_in_use:
-                res_key[idx] = mk
-            elif ak and ak in poly_keys_in_use:
-                res_key[idx] = ak
-            else:
-                res_key[idx] = mk  # orphan -- display as its pname-derived key
+            pname_pr_mismatch[p["oid"]] = (
+                1 if p["pname_key"] and p["pr_key"]
+                and p["pname_key"] != p["pr_key"] else 0
+            )
 
         poly_key_counts = Counter(k for k in poly_key.values() if k)
         res_key_counts = Counter(k for k in res_key.values() if k)
@@ -570,16 +636,28 @@ class MatchPrecincts:
             rc = res_key_counts.get(k, 0)
             res_status[idx] = classify_status(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
 
-        # Write to polygon FC
-        with arcpy.da.UpdateCursor(
-                work_fc, ["OID@", "MATCH_KEY", "MATCH_STATUS"]) as cur:
+        # Write to polygon FC (include PNAME_PR_MISMATCH if the column exists)
+        work_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        cur_fields = ["OID@", "MATCH_KEY", "MATCH_STATUS"]
+        has_mismatch_col = "PNAME_PR_MISMATCH" in work_fields
+        if has_mismatch_col:
+            cur_fields.append("PNAME_PR_MISMATCH")
+        with arcpy.da.UpdateCursor(work_fc, cur_fields) as cur:
             for row in cur:
                 oid = row[0]
-                cur.updateRow([
+                new_row = [
                     oid,
                     poly_key.get(oid, ""),
                     poly_status.get(oid, "ORPHAN_POLYGON"),
-                ])
+                ]
+                if has_mismatch_col:
+                    new_row.append(pname_pr_mismatch.get(oid, 0))
+                cur.updateRow(new_row)
+
+        arcpy.AddMessage(
+            f"Matching: paired {len(match_pairs)} polygons with result rows "
+            f"({sum(pname_pr_mismatch.values())} polygons had PNAME <> PR)."
+        )
 
         # --- Create working results table ---
         arcpy.AddMessage(f"Creating working results table: {work_tbl_name}")
@@ -869,12 +947,15 @@ class MatchPrecincts:
 
         existing_fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
         has_prior = {"PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"} <= existing_fc_fields
+        has_mismatch = "PNAME_PR_MISMATCH" in existing_fc_fields
         poly_fields = ["OID@", "FIPS", "CNAME"]
         for f in ("PNAME", "PR", "MATCH_KEY", "MATCH_STATUS"):
             if f in existing_fc_fields or f in ("MATCH_KEY", "MATCH_STATUS"):
                 poly_fields.append(f)
         if has_prior:
             poly_fields += ["PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"]
+        if has_mismatch:
+            poly_fields.append("PNAME_PR_MISMATCH")
 
         poly_by_key = defaultdict(list)
         all_polys = []
@@ -905,6 +986,8 @@ class MatchPrecincts:
         ]
         if has_prior:
             base_cols += ["POLY_PRIOR_PNAMES", "POLY_PRIOR_PRS", "POLY_PRIOR_KEYS"]
+        if has_mismatch:
+            base_cols += ["POLY_PNAME_PR_MISMATCH"]
         if has_tbl_hint:
             base_cols += ["HINT_POLY_OIDS"]
         report_cols = base_cols + result_fields_upper
@@ -938,6 +1021,10 @@ class MatchPrecincts:
                 row["POLY_PRIOR_PNAMES"] = _poly_cell(polys, "PRIOR_PNAME")
                 row["POLY_PRIOR_PRS"] = _poly_cell(polys, "PRIOR_PR")
                 row["POLY_PRIOR_KEYS"] = _poly_cell(polys, "PRIOR_KEY")
+            if has_mismatch:
+                row["POLY_PNAME_PR_MISMATCH"] = _poly_cell(
+                    polys, "PNAME_PR_MISMATCH"
+                )
             if has_tbl_hint:
                 row["HINT_POLY_OIDS"] = r.get("HINT_POLY_OIDS", "") or ""
             for c in result_fields_upper:
@@ -966,6 +1053,10 @@ class MatchPrecincts:
                 row["POLY_PRIOR_PNAMES"] = str(p.get("PRIOR_PNAME", "") or "")
                 row["POLY_PRIOR_PRS"] = str(p.get("PRIOR_PR", "") or "")
                 row["POLY_PRIOR_KEYS"] = str(p.get("PRIOR_KEY", "") or "")
+            if has_mismatch:
+                row["POLY_PNAME_PR_MISMATCH"] = str(
+                    p.get("PNAME_PR_MISMATCH", "") or ""
+                )
             if has_tbl_hint:
                 row["HINT_POLY_OIDS"] = ""
             for c in result_fields_upper:

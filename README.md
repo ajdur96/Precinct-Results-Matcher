@@ -14,9 +14,13 @@ for a state, the tool:
    strips a trailing `-XX` ballot-style suffix — so stacked duplicates and
    ballot-style splits (e.g. `14-0-FG`, `14-0-LP`, `14-0-RR`) collapse to a
    single feature.
-3. Auto-matches each result row to a polygon with a two-pass bipartite match:
-   PNAME first; PR as a fallback only if a polygon's PNAME didn't match
-   anything and the PR key isn't already claimed by another polygon's PNAME.
+3. Auto-matches each result row to a polygon with a max-cardinality
+   bipartite match: each polygon exposes two candidate keys (base PNAME and
+   base PR), each result row exposes two (`pname` and `vf_pname`-derived),
+   and the algorithm finds the pairing that matches the most pairs overall.
+   Stronger edges (same-field on both sides) are preferred so natural
+   PNAME↔PNAME matches land first, with PR used as the disambiguator for
+   polygons where PNAME creates a collision.
 4. Writes editable working artifacts (polygon FC + results table) to the Pro
    project's default GDB, each stamped with `MATCH_KEY` and `MATCH_STATUS`.
 5. Writes the joined deliverable feature class to
@@ -101,6 +105,11 @@ no need to type them.
 
 Polygons that were auto-dissolved get a `DISSOLVE_COUNT` field showing how
 many source polygons merged into that feature.
+
+Polygons whose base PNAME and base PR disagree get `PNAME_PR_MISMATCH = 1`
+on the working FC. Filter to this to see cases where the source shapefile
+is internally inconsistent (e.g. PNAME was edited without updating PR,
+or the county uses different conventions for the two fields).
 
 ### Prior-election hints (optional)
 

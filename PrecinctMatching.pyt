@@ -1048,19 +1048,58 @@ class MatchPrecincts:
                 "build hints."
             )
 
-        # Spatial join current -> prior with LARGEST_OVERLAP
-        sj_fc = os.path.join(arcpy.env.scratchGDB, "_prior_sj")
+        # Spatial join current -> prior with LARGEST_OVERLAP.
+        # Write the intermediate FC into the default GDB -- scratchGDB can be
+        # read-only or unreachable on locked-down VDs. Also reproject the join
+        # features into the target CRS when they differ, otherwise SpatialJoin
+        # raises ERROR 000224 ("Cannot insert features").
+        default_gdb_for_sj = os.path.dirname(work_fc)
+        sj_fc = os.path.join(default_gdb_for_sj, "_prior_sj")
         if arcpy.Exists(sj_fc):
             arcpy.management.Delete(sj_fc)
 
+        target_sr = arcpy.Describe(work_fc).spatialReference
+        join_sr = arcpy.Describe(prior_input).spatialReference
+        join_features_for_sj = prior_input
+        reprojected = None
+        if (target_sr and join_sr
+                and target_sr.factoryCode != join_sr.factoryCode
+                and target_sr.factoryCode and join_sr.factoryCode):
+            reprojected = os.path.join(default_gdb_for_sj, "_prior_sj_proj")
+            if arcpy.Exists(reprojected):
+                arcpy.management.Delete(reprojected)
+            try:
+                arcpy.management.Project(
+                    in_dataset=prior_input,
+                    out_dataset=reprojected,
+                    out_coor_system=target_sr,
+                )
+                join_features_for_sj = reprojected
+                arcpy.AddMessage(
+                    f"Reprojected prior shapefile to match current "
+                    f"({join_sr.name} -> {target_sr.name})."
+                )
+            except Exception as e:
+                arcpy.AddWarning(
+                    f"Could not reproject prior shapefile ({e}); SpatialJoin "
+                    "may fail."
+                )
+                join_features_for_sj = prior_input
+
         arcpy.analysis.SpatialJoin(
             target_features=work_fc,
-            join_features=prior_input,
+            join_features=join_features_for_sj,
             out_feature_class=sj_fc,
             join_operation="JOIN_ONE_TO_ONE",
             join_type="KEEP_ALL",
             match_option="LARGEST_OVERLAP",
         )
+
+        if reprojected is not None:
+            try:
+                arcpy.management.Delete(reprojected)
+            except Exception:
+                pass
 
         sj_fields = {f.name for f in arcpy.ListFields(sj_fc)}
 

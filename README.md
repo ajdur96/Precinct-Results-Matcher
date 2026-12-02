@@ -90,7 +90,7 @@ no need to type them.
 | --- | --- |
 | `{defaultGDB}\{STATE}_{YR}_WorkingPrecincts` | Polygon FC, editable, with `MATCH_KEY` and `MATCH_STATUS` |
 | `{defaultGDB}\{STATE}_{YR}_WorkingResults` | Results table, editable, same stamp fields |
-| `R:\PrecinctDev{YR}\Results\PrecinctResults{YR}.gdb\{STATE}_{YR}_PrecinctResults` | Joined deliverable feature class |
+| `R:\PrecinctDev{YR}\Results\PrecinctResults{YR}.gdb\{STATE}_{YR}_PrecinctResults` | Joined deliverable feature class — original shapefile fields + `MATCH` + joined result columns + `{RACE}_TOTAL` / `{RACE}_MARGIN` for PRES / SEN / HOUSE / GOV / SPSEN when the race has both an R and a D column. Includes null-geometry rows with `NOGEO='Y'` for result rows that couldn't be matched to a polygon, so totals reconcile to the input table. |
 | `R:\PrecinctDev{YR}\Results\{STATE}_{YR}_MatchReport.csv` | Per-row reconciliation report |
 
 ### `MATCH_STATUS` values

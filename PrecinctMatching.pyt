@@ -87,21 +87,29 @@ def strip_ballot_suffix(s: str) -> str:
     return _BALLOT_SUFFIX_RE.sub("", s)
 
 
-def name_variants(raw, source_label):
+def name_variants(raw, source_label, enable_aggressive=False):
     """Return a list of (normalized_variant, variant_source_label) tuples
     for a raw precinct / town name. The first entry is the canonical base
-    key (norm + ballot-suffix strip); subsequent entries are alt forms that
-    extend matching for town-reporting states:
+    key (norm + ballot-suffix strip); subsequent entries are alt forms:
 
       * `<source>`          - canonical base (highest-priority candidate)
-      * `<source>_nosubp`   - strips a trailing " N-N" sub-precinct suffix
-                              ("LEWISTON 1-1" -> "LEWISTON")
       * `<source>_nosuffix` - strips common town suffixes
                               (TOWNSHIP, TWP, UNORGANIZED, UT, PLANTATION,
-                              PLT, GORE)
+                              PLT, GORE). Low collision risk; always on.
+      * `<source>_nosubp`   - strips a trailing " N-N" sub-precinct suffix
+                              ("LEWISTON 1-1" -> "LEWISTON"). High
+                              collision risk for precinct-reporting states
+                              (collapses every EVANSTON 1-N, 2-N, ...
+                              together), so only emitted when
+                              enable_aggressive=True.
       * `<source>_firstseg` - first dash-segment of a non-numeric compound
-                              name ("ALBION-UNITY" -> "ALBION")
-    """
+                              name ("ALBION-UNITY" -> "ALBION"). Same risk
+                              class as _nosubp; gated the same way.
+
+    enable_aggressive should be set to True only for town-reporting states
+    (where the input table carries a `tname` column we'd aggregate on);
+    precinct-reporting states should get the safer default of primary +
+    _nosuffix only."""
     if raw is None or (isinstance(raw, float) and pd.isna(raw)):
         return []
     n = strip_ballot_suffix(norm_pname(raw))
@@ -110,11 +118,6 @@ def name_variants(raw, source_label):
     out = [(n, source_label)]
     seen = {n}
 
-    m = _SUBPRECINCT_SUFFIX_RE.sub("", n).strip()
-    if m and m != n and m not in seen:
-        out.append((m, f"{source_label}_nosubp"))
-        seen.add(m)
-
     for rx in _TOWN_SUFFIX_RES:
         m = rx.sub("", n).strip()
         if m and m != n and m not in seen:
@@ -122,11 +125,17 @@ def name_variants(raw, source_label):
             seen.add(m)
             break
 
-    if "-" in n:
-        first = n.split("-")[0].strip()
-        if first and not first.isdigit() and first not in seen:
-            out.append((first, f"{source_label}_firstseg"))
-            seen.add(first)
+    if enable_aggressive:
+        m = _SUBPRECINCT_SUFFIX_RE.sub("", n).strip()
+        if m and m != n and m not in seen:
+            out.append((m, f"{source_label}_nosubp"))
+            seen.add(m)
+
+        if "-" in n:
+            first = n.split("-")[0].strip()
+            if first and not first.isdigit() and first not in seen:
+                out.append((first, f"{source_label}_firstseg"))
+                seen.add(first)
 
     return out
 
@@ -302,6 +311,13 @@ def release_dataset(path, active_map=None):
             pass
 
 
+RISKY_SOURCE_SUFFIXES = ("_nosubp", "_firstseg")
+
+
+def _is_risky_source(src_label: str) -> bool:
+    return any(src_label.endswith(s) for s in RISKY_SOURCE_SUFFIXES)
+
+
 def max_bipartite_match_weighted(poly_rows, agg_df):
     """Max-cardinality bipartite match between polygons and aggregated
     result rows. Each side exposes a list of candidate (key, source_label)
@@ -309,16 +325,20 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
     edges (both primary sources, same-field) are preferred in the
     augmenting-path exploration.
 
-    Required fields on inputs:
-      * poly_rows: list of dicts with 'oid', 'candidates' (list of (key, src)),
-        and 'fallback_key' (string used as orphan MATCH_KEY).
-      * agg_df: DataFrame with 'CANDIDATES' column (list of (key, src)) and
-        'MATCH_KEY' (orphan fallback key for unmatched result rows).
+    Safety pass: before matching, drops any 'risky' stripped-variant edge
+    (_nosubp, _firstseg) when the same variant key is claimed by more than
+    one polygon. That prevents counties with many precincts sharing a
+    stripped form (Evanston 1-1 through 9-5 all collapsing to EVANSTON)
+    from silently producing arbitrary matches when the primary key misses.
 
-    Returns (poly_key, res_key, match_pairs):
-      * poly_key    - dict {oid: assigned MATCH_KEY}
-      * res_key     - dict {agg_idx: assigned MATCH_KEY}
-      * match_pairs - dict {oid: (agg_idx, key_used)}
+    Returns (poly_key, res_key, match_pairs, poly_source, res_source):
+      * poly_key    - dict {oid: assigned MATCH}
+      * res_key     - dict {agg_idx: assigned MATCH}
+      * match_pairs - dict {oid: agg_idx}
+      * poly_source - dict {oid: source label that won the match
+                      (e.g. 'pname', 'pr', 'pname_nosuffix');
+                      '' for orphans}
+      * res_source  - dict {agg_idx: source label that won the match}
     """
     csv_by_key = defaultdict(list)  # key -> list of (agg_idx, src_label)
     for idx, row in agg_df.iterrows():
@@ -326,10 +346,27 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
             if k:
                 csv_by_key[k].append((idx, src))
 
-    poly_adj = {}  # oid -> list of (agg_idx, strength, key_used) strongest-first
+    poly_risky_users = defaultdict(set)
+    for p in poly_rows:
+        for k, src in p.get("candidates", []) or []:
+            if _is_risky_source(src):
+                poly_risky_users[k].add(p["oid"])
+    dangerous_keys = {k for k, oids in poly_risky_users.items() if len(oids) > 1}
+    dropped_edges = 0
+    if dangerous_keys:
+        for p in poly_rows:
+            kept = []
+            for k, src in p.get("candidates", []) or []:
+                if k in dangerous_keys and _is_risky_source(src):
+                    dropped_edges += 1
+                    continue
+                kept.append((k, src))
+            p["candidates"] = kept
+
+    poly_adj = {}  # oid -> list of (agg_idx, strength, key, poly_src, csv_src)
     for p in poly_rows:
         oid = p["oid"]
-        neighbors = {}  # agg_idx -> (strength, key_used)
+        neighbors = {}
         for poly_k, poly_src in p.get("candidates", []) or []:
             if not poly_k:
                 continue
@@ -337,23 +374,23 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
                 strength = _edge_strength(poly_src, csv_src)
                 prev = neighbors.get(agg_idx)
                 if prev is None or prev[0] < strength:
-                    neighbors[agg_idx] = (strength, poly_k)
+                    neighbors[agg_idx] = (strength, poly_k, poly_src, csv_src)
         poly_adj[oid] = sorted(
-            ((c, s, k) for c, (s, k) in neighbors.items()),
+            ((c, s, k, ps, cs) for c, (s, k, ps, cs) in neighbors.items()),
             key=lambda t: -t[1],
         )
 
-    match_p2c = {}  # oid -> (agg_idx, key_used)
-    match_c2p = {}  # agg_idx -> oid
+    match_p2c = {}  # oid -> (agg_idx, key_used, poly_src, csv_src)
+    match_c2p = {}
 
     def try_augment(oid, visited):
-        for agg_idx, _s, key_used in poly_adj.get(oid, ()):
+        for agg_idx, _s, key_used, poly_src, csv_src in poly_adj.get(oid, ()):
             if agg_idx in visited:
                 continue
             visited.add(agg_idx)
             if (agg_idx not in match_c2p
                     or try_augment(match_c2p[agg_idx], visited)):
-                match_p2c[oid] = (agg_idx, key_used)
+                match_p2c[oid] = (agg_idx, key_used, poly_src, csv_src)
                 match_c2p[agg_idx] = oid
                 return True
         return False
@@ -367,21 +404,37 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
             try_augment(oid, set())
 
     poly_key = {}
+    poly_source = {}
     for p in poly_rows:
         oid = p["oid"]
         if oid in match_p2c:
             poly_key[oid] = match_p2c[oid][1]
+            poly_source[oid] = match_p2c[oid][2]
         else:
             poly_key[oid] = p.get("fallback_key", "") or ""
+            poly_source[oid] = ""
 
     res_key = {}
+    res_source = {}
     for idx, row in agg_df.iterrows():
         if idx in match_c2p:
-            res_key[idx] = match_p2c[match_c2p[idx]][1]
+            info = match_p2c[match_c2p[idx]]
+            res_key[idx] = info[1]
+            res_source[idx] = info[3]
         else:
             res_key[idx] = row["MATCH"]
+            res_source[idx] = ""
 
-    return poly_key, res_key, match_p2c
+    simple_pairs = {oid: info[0] for oid, info in match_p2c.items()}
+    if dropped_edges:
+        try:
+            arcpy.AddMessage(
+                f"Safety: dropped {dropped_edges} risky stripped-variant edge(s) "
+                f"shared by multiple polygons."
+            )
+        except Exception:
+            pass
+    return poly_key, res_key, simple_pairs, poly_source, res_source
 
 
 RACE_PREFIXES = {
@@ -699,7 +752,8 @@ class MatchPrecincts:
             seen = set()
 
             def add_variants(raw, label):
-                for variant_str, variant_src in name_variants(raw, label):
+                for variant_str, variant_src in name_variants(
+                        raw, label, enable_aggressive=has_tname):
                     k = f"{fips}{MATCH_KEY_SEPARATOR}{variant_str}" if fips and variant_str else ""
                     if k and k not in seen:
                         cands.append((k, variant_src))
@@ -926,11 +980,18 @@ class MatchPrecincts:
                 pr_key = (f"{f5}{MATCH_KEY_SEPARATOR}{d['BASE_PR']}"
                           if d.get("BASE_PR") else "")
 
-                # Build full variant candidates from PNAME and PR
+                # Build full variant candidates from PNAME and PR.
+                # Stripped variants (_nosubp, _firstseg) are only emitted
+                # when has_tname (town-reporting states) to avoid silently
+                # collapsing precinct-level codes like EVANSTON 1-1 /
+                # EVANSTON 1-2 / ... into a single alt key.
                 cands = []
                 seen = set()
-                for v_str, v_src in (name_variants(d.get("PNAME"), "pname")
-                                     + name_variants(d.get("PR"), "pr")):
+                for v_str, v_src in (
+                        name_variants(d.get("PNAME"), "pname",
+                                      enable_aggressive=has_tname)
+                        + name_variants(d.get("PR"), "pr",
+                                        enable_aggressive=has_tname)):
                     k = f"{f5}{MATCH_KEY_SEPARATOR}{v_str}" if f5 and v_str else ""
                     if k and k not in seen:
                         cands.append((k, v_src))
@@ -942,11 +1003,59 @@ class MatchPrecincts:
                     "fallback_key": pname_key or pr_key or "",
                     "pname_key": pname_key,
                     "pr_key": pr_key,
+                    "fips5": f5,
                 })
 
-        poly_key, res_key, match_pairs = max_bipartite_match_weighted(
+        (poly_key, res_key, match_pairs,
+         poly_source, res_source) = max_bipartite_match_weighted(
             poly_rows, agg
         )
+
+        # Cross-field conflict detection: a match where the polygon's
+        # candidate came from PR but the CSV candidate came from PNAME
+        # (or vice versa), AND another polygon in the same county has a
+        # direct PNAME<->PNAME candidate for that CSV key. The direct
+        # candidate didn't win the bipartite assignment, but the match we
+        # kept is suspicious enough to call out.
+        poly_by_oid = {p["oid"]: p for p in poly_rows}
+        # Index: (fips5, pname_key) -> set of OIDs with that pname candidate
+        pname_key_by_county = defaultdict(set)
+        for p in poly_rows:
+            for k, src in p.get("candidates", []):
+                if src == "pname":
+                    pname_key_by_county[(p["fips5"], k)].add(p["oid"])
+
+        def _is_crossfield(poly_src: str, csv_src: str) -> bool:
+            if not poly_src or not csv_src:
+                return False
+            poly_from_pr = poly_src == "pr" or poly_src.startswith("pr_")
+            csv_from_pname = csv_src == "pname" or csv_src.startswith("pname_")
+            if poly_from_pr and csv_from_pname:
+                return True
+            poly_from_pname = poly_src == "pname" or poly_src.startswith("pname_")
+            csv_from_pr = csv_src == "pr" or csv_src.startswith("pr_")
+            if poly_from_pname and csv_from_pr:
+                return True
+            return False
+
+        crossfield_oids = set()
+        for oid, agg_idx in match_pairs.items():
+            poly_src = poly_source.get(oid, "")
+            csv_src = res_source.get(agg_idx, "")
+            if not _is_crossfield(poly_src, csv_src):
+                continue
+            # Would another polygon in the same county offer a same-field
+            # PNAME<->PNAME edge for this CSV record?
+            f5 = poly_by_oid[oid]["fips5"]
+            csv_candidates = (agg.at[agg_idx, "CANDIDATES"]
+                              if "CANDIDATES" in agg.columns else [])
+            csv_pname_keys = [k for k, s in (csv_candidates or [])
+                              if s == "pname"]
+            for ck in csv_pname_keys:
+                rivals = pname_key_by_county.get((f5, ck), set()) - {oid}
+                if rivals:
+                    crossfield_oids.add(oid)
+                    break
 
         # PNAME <> PR mismatch flag per polygon (true when the two canonical
         # base keys disagree on the same polygon -- a signal of data
@@ -965,17 +1074,39 @@ class MatchPrecincts:
         for oid, k in poly_key.items():
             pc = poly_key_counts.get(k, 0)
             rc = res_key_counts.get(k, 0)
-            poly_status[oid] = classify_status(k, pc, rc) if pc > 0 else "ORPHAN_POLYGON"
+            s = classify_status(k, pc, rc) if pc > 0 else "ORPHAN_POLYGON"
+            # Promote matched polygons to CONFLICT_CROSSFIELD when the match
+            # looks suspicious (see detection block above).
+            if s == "MATCHED" and oid in crossfield_oids:
+                s = "CONFLICT_CROSSFIELD"
+            poly_status[oid] = s
 
+        # For CSV rows, match the polygon's CROSSFIELD status so both sides
+        # show the same label for a paired record.
         res_status = {}
         for idx, k in res_key.items():
             pc = poly_key_counts.get(k, 0)
             rc = res_key_counts.get(k, 0)
-            res_status[idx] = classify_status(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
+            s = classify_status(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
+            if s == "MATCHED":
+                paired_oid = None
+                for oid, agg_idx in match_pairs.items():
+                    if agg_idx == idx:
+                        paired_oid = oid
+                        break
+                if paired_oid is not None and paired_oid in crossfield_oids:
+                    s = "CONFLICT_CROSSFIELD"
+            res_status[idx] = s
 
-        # Write to polygon FC (include PNAME_PR_MISMATCH if the column exists)
+        # Add MATCH_SOURCE column alongside MATCH / MATCH_STATUS on the FC.
         work_fields = {f.name for f in arcpy.ListFields(work_fc)}
-        cur_fields = ["OID@", "MATCH", "MATCH_STATUS"]
+        extras = []
+        if "MATCH_SOURCE" not in work_fields:
+            extras.append(["MATCH_SOURCE", "TEXT", None, 30])
+        add_fields_safe(work_fc, extras)
+
+        work_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        cur_fields = ["OID@", "MATCH", "MATCH_STATUS", "MATCH_SOURCE"]
         has_mismatch_col = "PNAME_PR_MISMATCH" in work_fields
         if has_mismatch_col:
             cur_fields.append("PNAME_PR_MISMATCH")
@@ -986,14 +1117,17 @@ class MatchPrecincts:
                     oid,
                     poly_key.get(oid, ""),
                     poly_status.get(oid, "ORPHAN_POLYGON"),
+                    poly_source.get(oid, ""),
                 ]
                 if has_mismatch_col:
                     new_row.append(pname_pr_mismatch.get(oid, 0))
                 cur.updateRow(new_row)
 
+        crossfield_count = len(crossfield_oids)
         arcpy.AddMessage(
             f"Matching: paired {len(match_pairs)} polygons with result rows "
-            f"({sum(pname_pr_mismatch.values())} polygons had PNAME <> PR)."
+            f"({sum(pname_pr_mismatch.values())} polygons had PNAME <> PR, "
+            f"{crossfield_count} CONFLICT_CROSSFIELD flagged)."
         )
 
         # --- Create working results table ---
@@ -1012,6 +1146,7 @@ class MatchPrecincts:
             ["VF_PNAME", "TEXT", None, 50],
             ["MATCH", "TEXT", None, MATCH_KEY_LEN],
             ["MATCH_STATUS", "TEXT", None, 25],
+            ["MATCH_SOURCE", "TEXT", None, 30],
             ["COUNTY_HAS_ISSUES", "SHORT"],
             ["SPLIT_COUNT", "SHORT"],
         ]
@@ -1046,7 +1181,8 @@ class MatchPrecincts:
 
         ins_fields = (
             ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
-             "MATCH", "MATCH_STATUS", "COUNTY_HAS_ISSUES", "SPLIT_COUNT"]
+             "MATCH", "MATCH_STATUS", "MATCH_SOURCE",
+             "COUNTY_HAS_ISSUES", "SPLIT_COUNT"]
             + [c.upper() for c in result_cols]
             + [name for total, margin, *_ in race_summaries for name in (total, margin)]
         )
@@ -1061,6 +1197,7 @@ class MatchPrecincts:
                     row.get("VF_PNAME") or "",
                     res_key.get(idx, ""),
                     res_status.get(idx, "ORPHAN_RESULT"),
+                    res_source.get(idx, ""),
                     1 if row_fips in bad_county_fips else 0,
                     int(row.get("SPLIT_COUNT") or 1),
                 ]
@@ -1369,9 +1506,9 @@ class MatchPrecincts:
     # Diagnostic / internal fields that belong on the working FC but not on
     # the deliverable. Dropped after CopyFeatures to the deliverable FC.
     DIAGNOSTIC_FIELDS = (
-        "MATCH_STATUS", "BASE_PNAME", "BASE_PR", "DISSOLVE_COUNT",
-        "PNAME_PR_MISMATCH", "PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY",
-        "COUNTY_HAS_ISSUES",
+        "MATCH_STATUS", "MATCH_SOURCE", "BASE_PNAME", "BASE_PR",
+        "DISSOLVE_COUNT", "PNAME_PR_MISMATCH", "PRIOR_PNAME", "PRIOR_PR",
+        "PRIOR_KEY", "COUNTY_HAS_ISSUES",
     )
 
     def _build_joined_and_report(self, work_fc, work_tbl, joined_fc,
@@ -1503,6 +1640,7 @@ class MatchPrecincts:
         existing_fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
         has_prior = {"PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"} <= existing_fc_fields
         has_mismatch = "PNAME_PR_MISMATCH" in existing_fc_fields
+        has_source = "MATCH_SOURCE" in existing_fc_fields
         poly_fields = ["OID@", "FIPS", "CNAME"]
         for f in ("PNAME", "PR", "MATCH", "MATCH_STATUS"):
             if f in existing_fc_fields or f in ("MATCH", "MATCH_STATUS"):
@@ -1511,6 +1649,8 @@ class MatchPrecincts:
             poly_fields += ["PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"]
         if has_mismatch:
             poly_fields.append("PNAME_PR_MISMATCH")
+        if has_source:
+            poly_fields.append("MATCH_SOURCE")
 
         poly_by_key = defaultdict(list)
         all_polys = []
@@ -1541,6 +1681,8 @@ class MatchPrecincts:
         ]
         if has_prior:
             base_cols += ["POLY_PRIOR_PNAMES", "POLY_PRIOR_PRS", "POLY_PRIOR_KEYS"]
+        if has_source:
+            base_cols += ["POLY_MATCH_SOURCES"]
         if has_mismatch:
             base_cols += ["POLY_PNAME_PR_MISMATCH"]
         if has_tbl_hint:
@@ -1576,6 +1718,8 @@ class MatchPrecincts:
                 row["POLY_PRIOR_PNAMES"] = _poly_cell(polys, "PRIOR_PNAME")
                 row["POLY_PRIOR_PRS"] = _poly_cell(polys, "PRIOR_PR")
                 row["POLY_PRIOR_KEYS"] = _poly_cell(polys, "PRIOR_KEY")
+            if has_source:
+                row["POLY_MATCH_SOURCES"] = _poly_cell(polys, "MATCH_SOURCE")
             if has_mismatch:
                 row["POLY_PNAME_PR_MISMATCH"] = _poly_cell(
                     polys, "PNAME_PR_MISMATCH"
@@ -1608,6 +1752,8 @@ class MatchPrecincts:
                 row["POLY_PRIOR_PNAMES"] = str(p.get("PRIOR_PNAME", "") or "")
                 row["POLY_PRIOR_PRS"] = str(p.get("PRIOR_PR", "") or "")
                 row["POLY_PRIOR_KEYS"] = str(p.get("PRIOR_KEY", "") or "")
+            if has_source:
+                row["POLY_MATCH_SOURCES"] = str(p.get("MATCH_SOURCE", "") or "")
             if has_mismatch:
                 row["POLY_PNAME_PR_MISMATCH"] = str(
                     p.get("PNAME_PR_MISMATCH", "") or ""
@@ -1620,11 +1766,12 @@ class MatchPrecincts:
 
         status_order = {
             "MATCHED": 0,
-            "CONFLICT_DUP_POLY": 1,
-            "CONFLICT_DUP_RESULT": 2,
-            "CONFLICT_AMBIGUOUS": 3,
-            "ORPHAN_RESULT": 4,
-            "ORPHAN_POLYGON": 5,
+            "CONFLICT_CROSSFIELD": 1,
+            "CONFLICT_DUP_POLY": 2,
+            "CONFLICT_DUP_RESULT": 3,
+            "CONFLICT_AMBIGUOUS": 4,
+            "ORPHAN_RESULT": 5,
+            "ORPHAN_POLYGON": 6,
         }
         report_rows.sort(key=lambda r: (
             str(r.get("FIPS", "")),

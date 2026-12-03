@@ -583,7 +583,16 @@ class MatchPrecincts:
             direction="Input",
         )
 
-        return [p_tbl, p_shp, p_elec, p_refresh, p_prior]
+        p_export_shp = arcpy.Parameter(
+            displayName="Also export deliverable as shapefile",
+            name="export_shapefile",
+            datatype="GPBoolean",
+            parameterType="Optional",
+            direction="Input",
+        )
+        p_export_shp.value = False
+
+        return [p_tbl, p_shp, p_elec, p_refresh, p_prior, p_export_shp]
 
     def isLicensed(self):
         return True
@@ -596,6 +605,14 @@ class MatchPrecincts:
         election = parameters[2].valueAsText.upper().strip()
         refresh = bool(parameters[3].value)
         prior_input = parameters[4].valueAsText if parameters[4].value else None
+        export_shp = bool(parameters[5].value) if len(parameters) > 5 else False
+
+        # Stash on self so _build_joined_and_report can trigger the export
+        # after rebuilding the deliverable in both initial and refresh paths.
+        self._export_shp = export_shp
+        self._state = None
+        self._year = None
+        self._gdb_folder = None
 
         # --- Read input table ---
         arcpy.AddMessage(f"Reading input table: {table_input}")
@@ -659,6 +676,9 @@ class MatchPrecincts:
         gdb_folder = Path(fr"R:\PrecinctDev{year}\Results")
         gdb_folder.mkdir(parents=True, exist_ok=True)
         gdb_path = gdb_folder / f"PrecinctResults{year}.gdb"
+        self._state = state
+        self._year = year
+        self._gdb_folder = gdb_folder
         if not arcpy.Exists(str(gdb_path)):
             arcpy.AddMessage(f"Creating year GDB: {gdb_path}")
             arcpy.management.CreateFileGDB(str(gdb_folder), gdb_path.name)
@@ -1574,6 +1594,113 @@ class MatchPrecincts:
 
         arcpy.AddMessage(f"Writing match report: {report_path}")
         self._write_report(work_fc, work_tbl, report_path, result_cols)
+
+        if getattr(self, "_export_shp", False):
+            self._export_shapefile(joined_fc)
+
+    def _export_shapefile(self, joined_fc):
+        """Write the deliverable FC as a shapefile at the legacy path pattern
+        R:\\PrecinctDev{YR}\\Results\\{STATE}_{YR}_Results.shp. After the
+        export, verifies the shapefile row count matches the FC's; if the
+        shapefile dropped null-geometry orphan rows (some Pro versions do),
+        writes those rows to a sibling {STATE}_{YR}_Results_Orphans.dbf so
+        sum(shapefile) + sum(orphan dbf) == sum(FC) still reconciles to the
+        input table."""
+        state = getattr(self, "_state", None)
+        year = getattr(self, "_year", None)
+        gdb_folder = getattr(self, "_gdb_folder", None)
+        if not state or not year or gdb_folder is None:
+            arcpy.AddWarning(
+                "Shapefile export skipped: output path metadata missing."
+            )
+            return
+
+        base = f"{state}_{year}_Results"
+        shp_path = gdb_folder / f"{base}.shp"
+        arcpy.AddMessage(f"Exporting deliverable shapefile: {shp_path}")
+
+        # Clean every shapefile companion file so CopyFeatures doesn't fight
+        # a stale .cpg or .shp.xml with a different schema.
+        for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg", ".sbn",
+                    ".sbx", ".shp.xml"):
+            p = gdb_folder / (base + ext)
+            if p.exists():
+                try:
+                    p.unlink()
+                except Exception as e:
+                    arcpy.AddWarning(f"Could not delete {p.name}: {e}")
+
+        try:
+            arcpy.management.CopyFeatures(joined_fc, str(shp_path))
+        except arcpy.ExecuteError as e:
+            arcpy.AddWarning(
+                f"Shapefile export failed ({e}); deliverable FC in the GDB "
+                "is still available."
+            )
+            return
+
+        try:
+            gdb_count = int(arcpy.management.GetCount(joined_fc)[0])
+            shp_count = int(arcpy.management.GetCount(str(shp_path))[0])
+        except Exception as e:
+            arcpy.AddWarning(f"Could not verify shapefile row count: {e}")
+            return
+
+        if shp_count == gdb_count:
+            arcpy.AddMessage(
+                f"Shapefile export verified: {shp_count} rows match the "
+                "deliverable FC."
+            )
+            return
+
+        # Shapefile dropped rows (almost certainly the null-geometry NOGEO='Y'
+        # orphans). Preserve them in a sibling .dbf so totals still reconcile.
+        dropped = gdb_count - shp_count
+        arcpy.AddWarning(
+            f"Shapefile export dropped {dropped} row(s) (likely null-"
+            "geometry orphan rows). Writing sibling .dbf to preserve "
+            "reconciliation."
+        )
+
+        existing_fields = {f.name for f in arcpy.ListFields(joined_fc)}
+        if "NOGEO" not in existing_fields:
+            arcpy.AddWarning(
+                "No NOGEO field on the deliverable; cannot isolate the "
+                "dropped rows for the sibling .dbf. Totals won't reconcile "
+                "in the shapefile alone."
+            )
+            return
+
+        nogeo_view = "_nogeo_export_view"
+        try:
+            if arcpy.Exists(nogeo_view):
+                arcpy.management.Delete(nogeo_view)
+        except Exception:
+            pass
+
+        orphan_dbf = gdb_folder / f"{base}_Orphans.dbf"
+        if orphan_dbf.exists():
+            try:
+                orphan_dbf.unlink()
+            except Exception as e:
+                arcpy.AddWarning(f"Could not delete stale {orphan_dbf.name}: {e}")
+
+        try:
+            arcpy.management.MakeFeatureLayer(
+                joined_fc, nogeo_view, "NOGEO = 'Y'"
+            )
+            arcpy.management.CopyRows(nogeo_view, str(orphan_dbf))
+            arcpy.AddMessage(
+                f"Orphan rows preserved at: {orphan_dbf.name} "
+                "(sum shapefile + orphan .dbf = input CSV total)."
+            )
+        except Exception as e:
+            arcpy.AddWarning(f"Could not write sibling orphan .dbf: {e}")
+        finally:
+            try:
+                arcpy.management.Delete(nogeo_view)
+            except Exception:
+                pass
 
     def _append_nogeo_orphan_rows(self, joined_fc, work_tbl, join_cols):
         """Insert one null-geometry row per ORPHAN_RESULT record on the

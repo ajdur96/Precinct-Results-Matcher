@@ -70,6 +70,7 @@ Open the **Match Precinct Results to Geometry** tool:
 | Election code | `G26` for 2026 general; year drives the output paths |
 | Refresh from edits | Leave unchecked on first run |
 | Previous matched precincts (optional) | Prior-election matched-results feature layer (e.g. `WY_2024_Results`). When supplied, adds prior-year context to help resolve orphans without changing auto-match assignments, **and** narrows the retained result-column schema to match the prior FC's (year-translated) so the deliverable schema stays stable across elections. |
+| Also export deliverable as shapefile | When checked, writes the deliverable to `R:\PrecinctDev{YR}\Results\{STATE}_{YR}_Results.shp` (legacy naming) in addition to the GDB FC. The export runs after every build (initial and refresh). If Pro drops null-geometry orphan rows during the shapefile conversion, the tool writes a sibling `{STATE}_{YR}_Results_Orphans.dbf` so sum(shapefile) + sum(orphan dbf) still equals the input table total. |
 
 The state code and year come from the input table's `sta` and `yr` columns;
 no need to type them.

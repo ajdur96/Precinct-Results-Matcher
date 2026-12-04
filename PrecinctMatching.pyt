@@ -1701,8 +1701,13 @@ class MatchPrecincts:
 
         tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
         if "HINT_POLY_OIDS" not in tbl_fields:
-            arcpy.management.AddField(
-                work_tbl, "HINT_POLY_OIDS", "TEXT", field_length=100
+            # Use the same lock-tolerant adder as the FC side so a stray
+            # attribute-table view of the just-created results table in
+            # Pro doesn't nuke the whole prior-hints step with ERROR
+            # 000852 "Cannot add field HINT_POLY_OIDS".
+            release_dataset(work_tbl, getattr(self, "_active_map", None))
+            add_fields_safe(
+                work_tbl, [["HINT_POLY_OIDS", "TEXT", None, 100]]
             )
 
         tagged = 0

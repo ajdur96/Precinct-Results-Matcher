@@ -131,13 +131,21 @@ writes three advisory fields onto the working polygon FC:
 - `PRIOR_PNAME` — the prior-year PNAME of the overlapping precinct
 - `PRIOR_PR` — the prior-year PR
 - `PRIOR_KEY` — a normalized key computed from the prior polygon's FIPS + PR
+  (empty when `PRIOR_PR` is a `9999…` placeholder code)
+- `PRIOR_NAME_KEY` — a normalized key computed from the prior polygon's
+  FIPS + cleaned PRIOR_PNAME (parentheticals and trailing sub-precinct
+  suffixes stripped). Fills in for town-reporting states where
+  `PRIOR_PR` is a town code that can never equal a PNAME-based result key
+- `PRIOR_FIPS_DIFFERS` — 1 when `LARGEST_OVERLAP` picked a prior polygon
+  whose FIPS differs from the current polygon's (indicates the overlap
+  crossed a county boundary and the hint is probably off)
 
 It also adds a `HINT_POLY_OIDS` field on the working results table pointing
-to the current polygon-OIDs whose `PRIOR_KEY` matches that result row's
-`MATCH_KEY` — i.e. "last year this result row belonged to the polygon that
-currently lives here." Useful for untangling orphans caused by renames or
-splits between elections. Auto-match assignments do not change based on
-hints; they are advisory only.
+to the current polygon-OIDs whose `PRIOR_KEY` **or** `PRIOR_NAME_KEY`
+matches that result row's `MATCH` — i.e. "last year this result row
+belonged to the polygon that currently lives here." Useful for untangling
+orphans caused by renames or splits between elections. Auto-match
+assignments do not change based on hints; they are advisory only.
 
 ## Assumptions
 

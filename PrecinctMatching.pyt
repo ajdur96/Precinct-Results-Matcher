@@ -240,6 +240,40 @@ def fips5(v) -> str:
 MATCH_KEY_SEPARATOR = "-"
 
 
+# Prior-election PR codes starting with "9999" are placeholder / unknown
+# identifiers shared across unrelated places and must not be used to key
+# a PRIOR_* field. Hard-coded list rather than a regex so grep finds it.
+_PRIOR_PLACEHOLDER_PREFIXES = ("9999",)
+
+
+def _is_prior_placeholder(raw) -> bool:
+    if raw is None:
+        return False
+    s = str(raw).strip()
+    if not s:
+        return False
+    return any(s.startswith(p) for p in _PRIOR_PLACEHOLDER_PREFIXES)
+
+
+_PAREN_RE = re.compile(r"\s*\([^)]*\)")
+
+
+def _clean_prior_pname(raw) -> str:
+    """Prepare a prior-election PNAME for base_key by stripping any
+    parenthetical annotation ("MILBRIDGE (T10 SD)") and any trailing
+    sub-precinct suffix ("MILLINOCKET 1-1" -> "MILLINOCKET"). Lets the
+    prior layer's PNAME line up with the current layer's even when the
+    prior data carried extra detail."""
+    if raw is None:
+        return ""
+    if isinstance(raw, float) and pd.isna(raw):
+        return ""
+    s = str(raw)
+    s = _PAREN_RE.sub("", s).strip()
+    s = _SUBPRECINCT_SUFFIX_RE.sub("", s).strip()
+    return s
+
+
 def base_key(fips_v, raw) -> str:
     """Normalized-and-stripped match key used for dissolve / matching.
     Format: '{fips5}-{normalized_name}' (e.g. '16003-NEW MEADOWS'), matching
@@ -1502,9 +1536,12 @@ class MatchPrecincts:
             ("PRIOR_PNAME", 100),
             ("PRIOR_PR", 30),
             ("PRIOR_KEY", MATCH_KEY_LEN),
+            ("PRIOR_NAME_KEY", MATCH_KEY_LEN),
         ):
             if name not in existing:
                 hint_fields.append([name, "TEXT", None, length])
+        if "PRIOR_FIPS_DIFFERS" not in existing:
+            hint_fields.append(["PRIOR_FIPS_DIFFERS", "SHORT", None, None])
         add_fields_safe(work_fc, hint_fields)
 
         prior_fields_present = {f.name for f in arcpy.ListFields(prior_input)}
@@ -1586,6 +1623,14 @@ class MatchPrecincts:
             if f:
                 read_fields.append(f)
 
+        # Current polygon fips (for PRIOR_FIPS_DIFFERS flag).
+        current_fips_by_oid = {}
+        cur_fips_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        if "FIPS" in cur_fips_fields:
+            with arcpy.da.SearchCursor(work_fc, ["OID@", "FIPS"]) as _c:
+                for oid, f in _c:
+                    current_fips_by_oid[oid] = fips5(f)
+
         hints = {}
         with arcpy.da.SearchCursor(sj_fc, read_fields) as cur:
             for row in cur:
@@ -1594,21 +1639,35 @@ class MatchPrecincts:
                 pname_v = d.get(prior_pname_fld, "") if prior_pname_fld else ""
                 pr_v = d.get(prior_pr_fld, "") if prior_pr_fld else ""
                 fips_v = d.get(prior_fips_fld, "") if prior_fips_fld else ""
-                # Prior key: prefer PR, else PNAME
-                if pr_v:
-                    pk = base_key(fips_v, pr_v)
-                elif pname_v:
-                    pk = base_key(fips_v, pname_v)
-                else:
-                    pk = ""
+                # PR-based key: suppress 9999x placeholder codes.
+                pk_pr = ""
+                if pr_v and not _is_prior_placeholder(pr_v):
+                    pk_pr = base_key(fips_v, pr_v)
+                # Name-based key: rescue town-reporting states where PRIOR_PR
+                # is a town/census code that can't ever equal a result's
+                # PNAME-based MATCH. Strip parentheticals and trailing
+                # sub-precinct ("MILLINOCKET 1-1" -> "MILLINOCKET").
+                pk_name = ""
+                if pname_v and not _is_prior_placeholder(pname_v):
+                    cleaned = _clean_prior_pname(pname_v)
+                    if cleaned:
+                        pk_name = base_key(fips_v, cleaned)
+                # Cross-county LARGEST_OVERLAP flag.
+                cur_f = current_fips_by_oid.get(tfid, "")
+                prior_f = fips5(fips_v)
+                fips_differs = 1 if (cur_f and prior_f and cur_f != prior_f) else 0
                 hints[tfid] = {
                     "PRIOR_PNAME": str(pname_v) if pname_v else "",
                     "PRIOR_PR": str(pr_v) if pr_v else "",
-                    "PRIOR_KEY": pk,
+                    "PRIOR_KEY": pk_pr,
+                    "PRIOR_NAME_KEY": pk_name,
+                    "PRIOR_FIPS_DIFFERS": fips_differs,
                 }
 
         with arcpy.da.UpdateCursor(
-            work_fc, ["OID@", "PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"]
+            work_fc,
+            ["OID@", "PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY",
+             "PRIOR_NAME_KEY", "PRIOR_FIPS_DIFFERS"],
         ) as cur:
             for row in cur:
                 h = hints.get(row[0], {})
@@ -1617,6 +1676,8 @@ class MatchPrecincts:
                     h.get("PRIOR_PNAME", ""),
                     h.get("PRIOR_PR", ""),
                     h.get("PRIOR_KEY", ""),
+                    h.get("PRIOR_NAME_KEY", ""),
+                    h.get("PRIOR_FIPS_DIFFERS", 0),
                 ])
 
         try:
@@ -1625,12 +1686,18 @@ class MatchPrecincts:
             pass
 
         # Reverse-lookup: for each result row, find current polygon OIDs whose
-        # PRIOR_KEY matches the result's MATCH_KEY.
-        key_to_oids = defaultdict(list)
-        with arcpy.da.SearchCursor(work_fc, ["OID@", "PRIOR_KEY"]) as cur:
-            for oid, pk in cur:
+        # PRIOR_KEY OR PRIOR_NAME_KEY matches the result's MATCH. Union both
+        # so town-reporting states (PNAME-keyed) and precinct-reporting
+        # states (PR-keyed) both get hints.
+        key_to_oids = defaultdict(set)
+        with arcpy.da.SearchCursor(
+            work_fc, ["OID@", "PRIOR_KEY", "PRIOR_NAME_KEY"]
+        ) as cur:
+            for oid, pk, pnk in cur:
                 if pk:
-                    key_to_oids[pk].append(oid)
+                    key_to_oids[pk].add(oid)
+                if pnk:
+                    key_to_oids[pnk].add(oid)
 
         tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
         if "HINT_POLY_OIDS" not in tbl_fields:
@@ -1644,18 +1711,24 @@ class MatchPrecincts:
         ) as cur:
             for row in cur:
                 mk = row[0] or ""
-                oids = key_to_oids.get(mk, [])
+                oids = sorted(key_to_oids.get(mk, ()))
                 hint = ",".join(str(o) for o in oids)
                 if hint:
                     tagged += 1
                 cur.updateRow([row[0], hint])
 
         matched_hints = sum(
-            1 for v in hints.values() if v.get("PRIOR_KEY")
+            1 for v in hints.values()
+            if v.get("PRIOR_KEY") or v.get("PRIOR_NAME_KEY")
+        )
+        fips_mismatch = sum(
+            1 for v in hints.values() if v.get("PRIOR_FIPS_DIFFERS")
         )
         arcpy.AddMessage(
             f"Prior hints: tagged {matched_hints} current polygons with a prior "
-            f"overlap; {tagged} result rows got a current-polygon suggestion."
+            f"overlap; {tagged} result rows got a current-polygon suggestion. "
+            f"{fips_mismatch} prior overlap(s) crossed county boundaries "
+            f"(see PRIOR_FIPS_DIFFERS)."
         )
 
     # ---------- Build deliverable + match report ----------
@@ -1665,7 +1738,8 @@ class MatchPrecincts:
     DIAGNOSTIC_FIELDS = (
         "MATCH_STATUS", "MATCH_SOURCE", "BASE_PNAME", "BASE_PR",
         "DISSOLVE_COUNT", "PNAME_PR_MISMATCH", "PRIOR_PNAME", "PRIOR_PR",
-        "PRIOR_KEY", "COUNTY_HAS_ISSUES",
+        "PRIOR_KEY", "PRIOR_NAME_KEY", "PRIOR_FIPS_DIFFERS",
+        "COUNTY_HAS_ISSUES",
     )
 
     def _build_joined_and_report(self, work_fc, work_tbl, joined_fc,
@@ -1903,6 +1977,8 @@ class MatchPrecincts:
 
         existing_fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
         has_prior = {"PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"} <= existing_fc_fields
+        has_prior_name_key = "PRIOR_NAME_KEY" in existing_fc_fields
+        has_prior_fips_diff = "PRIOR_FIPS_DIFFERS" in existing_fc_fields
         has_mismatch = "PNAME_PR_MISMATCH" in existing_fc_fields
         has_source = "MATCH_SOURCE" in existing_fc_fields
         poly_fields = ["OID@", "FIPS", "CNAME"]
@@ -1911,6 +1987,10 @@ class MatchPrecincts:
                 poly_fields.append(f)
         if has_prior:
             poly_fields += ["PRIOR_PNAME", "PRIOR_PR", "PRIOR_KEY"]
+        if has_prior_name_key:
+            poly_fields.append("PRIOR_NAME_KEY")
+        if has_prior_fips_diff:
+            poly_fields.append("PRIOR_FIPS_DIFFERS")
         if has_mismatch:
             poly_fields.append("PNAME_PR_MISMATCH")
         if has_source:
@@ -1945,6 +2025,10 @@ class MatchPrecincts:
         ]
         if has_prior:
             base_cols += ["POLY_PRIOR_PNAMES", "POLY_PRIOR_PRS", "POLY_PRIOR_KEYS"]
+        if has_prior_name_key:
+            base_cols += ["POLY_PRIOR_NAME_KEYS"]
+        if has_prior_fips_diff:
+            base_cols += ["POLY_PRIOR_FIPS_DIFFERS"]
         if has_source:
             base_cols += ["POLY_MATCH_SOURCES"]
         if has_mismatch:
@@ -1982,6 +2066,10 @@ class MatchPrecincts:
                 row["POLY_PRIOR_PNAMES"] = _poly_cell(polys, "PRIOR_PNAME")
                 row["POLY_PRIOR_PRS"] = _poly_cell(polys, "PRIOR_PR")
                 row["POLY_PRIOR_KEYS"] = _poly_cell(polys, "PRIOR_KEY")
+            if has_prior_name_key:
+                row["POLY_PRIOR_NAME_KEYS"] = _poly_cell(polys, "PRIOR_NAME_KEY")
+            if has_prior_fips_diff:
+                row["POLY_PRIOR_FIPS_DIFFERS"] = _poly_cell(polys, "PRIOR_FIPS_DIFFERS")
             if has_source:
                 row["POLY_MATCH_SOURCES"] = _poly_cell(polys, "MATCH_SOURCE")
             if has_mismatch:
@@ -2016,6 +2104,10 @@ class MatchPrecincts:
                 row["POLY_PRIOR_PNAMES"] = str(p.get("PRIOR_PNAME", "") or "")
                 row["POLY_PRIOR_PRS"] = str(p.get("PRIOR_PR", "") or "")
                 row["POLY_PRIOR_KEYS"] = str(p.get("PRIOR_KEY", "") or "")
+            if has_prior_name_key:
+                row["POLY_PRIOR_NAME_KEYS"] = str(p.get("PRIOR_NAME_KEY", "") or "")
+            if has_prior_fips_diff:
+                row["POLY_PRIOR_FIPS_DIFFERS"] = str(p.get("PRIOR_FIPS_DIFFERS", "") or "")
             if has_source:
                 row["POLY_MATCH_SOURCES"] = str(p.get("MATCH_SOURCE", "") or "")
             if has_mismatch:

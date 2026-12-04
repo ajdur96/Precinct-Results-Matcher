@@ -150,6 +150,31 @@ on the working FC. Filter to this to see cases where the source shapefile
 is internally inconsistent (e.g. PNAME was edited without updating PR,
 or the county uses different conventions for the two fields).
 
+### Composite host suggestions
+
+For each orphan polygon, the tool checks whether the polygon's name (or
+any segment of it, after section-3 normalization — `_clean` and
+`_nosuffix`) equals a non-first segment of a MATCHED result row's
+composite PNAME in the same county. If exactly one such MATCHED result
+exists, `SUGGEST_KEY` and `SUGGEST_REASON` are written on the polygon:
+
+- `SUGGEST_KEY` — the MATCH value of the composite result (what the
+  polygon would dissolve into)
+- `SUGGEST_REASON` — the result's composite PNAME (the evidence)
+
+Example: result row `STOCKHOLM/MADAWASKA LAKE` is MATCHED to the
+`STOCKHOLM` polygon. The `MADAWASKA LAKE` orphan polygon in the same
+county gets `SUGGEST_KEY = 23003-STOCKHOLM` /
+`SUGGEST_REASON = STOCKHOLM/MADAWASKA LAKE`. To apply the suggestion,
+set MATCH on the `MADAWASKA LAKE` polygon to `23003-STOCKHOLM` and
+EDIT_ACTION to `DISSOLVE`, then refresh — the two polygons become
+`MATCHED_MERGED` and the deliverable gets one feature with the union
+geometry.
+
+Advisory only: the tool doesn't change MATCH or EDIT_ACTION. When more
+than one MATCHED result would hit, `SUGGEST_REASON` is suffixed with
+"(and N other)" so the skill knows to ask rather than auto-apply.
+
 ### Prior-election hints (optional)
 
 When a previous matched-precincts feature layer is supplied, the tool

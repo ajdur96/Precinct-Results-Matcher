@@ -174,6 +174,71 @@ def name_variants(raw, source_label, enable_aggressive=False):
     return out
 
 
+def composite_tail_segments(name):
+    """Normalized TAIL segments of a composite name: every dash-separated
+    segment after the first, in canonical and _nosuffix / _clean forms.
+    The head segment is excluded because the primary auto-match already
+    fires on it; section 4 is about rescuing tail places that `_firstseg`
+    threw away (STOCKHOLM/MADAWASKA LAKE -> MADAWASKA LAKE, and so on)."""
+    if not name:
+        return set()
+    norm = strip_ballot_suffix(norm_pname(name))
+    if not norm:
+        return set()
+    parts = [p.strip() for p in norm.split(MATCH_KEY_SEPARATOR) if p.strip()]
+    if len(parts) < 2:
+        return set()
+    out = set()
+    for seg in parts[1:]:
+        if not seg:
+            continue
+        out.add(seg)
+        for rx in _TOWN_SUFFIX_RES:
+            m = rx.sub("", seg).strip()
+            if m and m != seg:
+                out.add(m)
+                break
+        cleaned = _clean_variant(seg)
+        if cleaned:
+            out.add(cleaned)
+    return out
+
+
+def polygon_name_variants(name):
+    """Normalized lookup variants for a polygon's own PNAME. Includes the
+    whole name (plus _nosuffix / _clean), and if the name is itself a
+    composite ("GOULDSBORO/T7 SD TWP"), each of its segments with the
+    same variants, so a composite polygon can match a composite result's
+    tail segment."""
+    if not name:
+        return set()
+    norm = strip_ballot_suffix(norm_pname(name))
+    if not norm:
+        return set()
+    out = {norm}
+    for rx in _TOWN_SUFFIX_RES:
+        m = rx.sub("", norm).strip()
+        if m and m != norm:
+            out.add(m)
+            break
+    cleaned = _clean_variant(norm)
+    if cleaned:
+        out.add(cleaned)
+    parts = [p.strip() for p in norm.split(MATCH_KEY_SEPARATOR) if p.strip()]
+    if len(parts) > 1:
+        for seg in parts:
+            out.add(seg)
+            for rx in _TOWN_SUFFIX_RES:
+                m = rx.sub("", seg).strip()
+                if m and m != seg:
+                    out.add(m)
+                    break
+            cleaned_seg = _clean_variant(seg)
+            if cleaned_seg:
+                out.add(cleaned_seg)
+    return out
+
+
 _PRIMARY_SOURCE_LABELS = {"pname", "pr", "vf_pname", "tname"}
 
 
@@ -1204,6 +1269,10 @@ class MatchPrecincts:
             add_batch.append(["EDIT_ACTION", "TEXT", None, 30])
         if "MERGE_COUNT" not in work_fields:
             add_batch.append(["MERGE_COUNT", "SHORT"])
+        if "SUGGEST_KEY" not in work_fields:
+            add_batch.append(["SUGGEST_KEY", "TEXT", None, MATCH_KEY_LEN])
+        if "SUGGEST_REASON" not in work_fields:
+            add_batch.append(["SUGGEST_REASON", "TEXT", None, 100])
         add_fields_safe(work_fc, add_batch)
 
         # --- Max-weight bipartite matching ---
@@ -1250,6 +1319,7 @@ class MatchPrecincts:
                     "pname_key": pname_key,
                     "pr_key": pr_key,
                     "fips5": f5,
+                    "pname_raw": str(d.get("PNAME", "") or ""),
                 })
 
         (poly_key, res_key, match_pairs,
@@ -1351,11 +1421,63 @@ class MatchPrecincts:
             extras.append(["MATCH_SOURCE", "TEXT", None, 30])
         add_fields_safe(work_fc, extras)
 
+        # --- Section 4: composite host suggestions (advisory) ---
+        # For each orphan polygon, check whether its name (or any of its
+        # own composite segments) equals a non-first segment of a
+        # MATCHED result row's composite PNAME in the same county, after
+        # section 3 normalization. If so, write SUGGEST_KEY (that
+        # result's MATCH) and SUGGEST_REASON (that result's PNAME) on
+        # the polygon so the skill can propose a DISSOLVE merge.
+        # Advisory only -- does not change MATCH or EDIT_ACTION on the
+        # polygon, so first-run cardinality is unchanged.
+        tail_by_fips = defaultdict(dict)  # fips -> {tail_seg: (match_key, pname)}
+        if "PNAME" in agg.columns:
+            for idx in agg.index:
+                if res_status.get(idx) != "MATCHED":
+                    continue
+                row_fips = fips5(agg.at[idx, "FIPS"])
+                row_pname = str(agg.at[idx, "PNAME"] or "")
+                match_key = res_key.get(idx, "")
+                if not row_fips or not match_key or not row_pname:
+                    continue
+                for tail_seg in composite_tail_segments(row_pname):
+                    tail_by_fips[row_fips].setdefault(
+                        tail_seg, (match_key, row_pname)
+                    )
+        suggestions = {}  # oid -> (suggest_key, suggest_reason)
+        for p in poly_rows:
+            oid = p["oid"]
+            if poly_status.get(oid) != "ORPHAN_POLYGON":
+                continue
+            pname = p.get("pname_raw", "")
+            fips = p.get("fips5", "")
+            if not pname or not fips:
+                continue
+            hits = {}  # match_key -> pname
+            for v in polygon_name_variants(pname):
+                tail_map = tail_by_fips.get(fips, {})
+                if v in tail_map:
+                    mk, rn = tail_map[v]
+                    hits.setdefault(mk, rn)
+            if not hits:
+                continue
+            if len(hits) == 1:
+                mk = next(iter(hits))
+                suggestions[oid] = (mk, hits[mk])
+            else:
+                mk = sorted(hits.keys())[0]
+                suggestions[oid] = (
+                    mk, f"{hits[mk]} (and {len(hits) - 1} other)"
+                )
+
         work_fields = {f.name for f in arcpy.ListFields(work_fc)}
         cur_fields = ["OID@", "MATCH", "MATCH_STATUS", "MATCH_SOURCE"]
         has_mismatch_col = "PNAME_PR_MISMATCH" in work_fields
         if has_mismatch_col:
             cur_fields.append("PNAME_PR_MISMATCH")
+        has_suggest_cols = {"SUGGEST_KEY", "SUGGEST_REASON"} <= work_fields
+        if has_suggest_cols:
+            cur_fields += ["SUGGEST_KEY", "SUGGEST_REASON"]
         with arcpy.da.UpdateCursor(work_fc, cur_fields) as cur:
             for row in cur:
                 oid = row[0]
@@ -1367,6 +1489,9 @@ class MatchPrecincts:
                 ]
                 if has_mismatch_col:
                     new_row.append(pname_pr_mismatch.get(oid, 0))
+                if has_suggest_cols:
+                    sk, sr = suggestions.get(oid, ("", ""))
+                    new_row += [sk, sr[:100]]
                 cur.updateRow(new_row)
 
         crossfield_count = len(crossfield_oids)
@@ -1375,6 +1500,13 @@ class MatchPrecincts:
             f"({sum(pname_pr_mismatch.values())} polygons had PNAME <> PR, "
             f"{crossfield_count} CONFLICT_CROSSFIELD flagged)."
         )
+        if suggestions:
+            arcpy.AddMessage(
+                f"Composite host suggestions: {len(suggestions)} orphan "
+                "polygon(s) match a tail segment of a MATCHED composite "
+                "result in the same county (see SUGGEST_KEY, "
+                "SUGGEST_REASON)."
+            )
 
         # --- Create working results table ---
         arcpy.AddMessage(f"Creating working results table: {work_tbl_name}")
@@ -1842,6 +1974,7 @@ class MatchPrecincts:
         "DISSOLVE_COUNT", "PNAME_PR_MISMATCH", "PRIOR_PNAME", "PRIOR_PR",
         "PRIOR_KEY", "PRIOR_NAME_KEY", "PRIOR_FIPS_DIFFERS",
         "COUNTY_HAS_ISSUES", "EDIT_ACTION",
+        "SUGGEST_KEY", "SUGGEST_REASON",
     )
 
     def _build_joined_and_report(self, work_fc, work_tbl, joined_fc,

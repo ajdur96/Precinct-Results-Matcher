@@ -403,6 +403,100 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
         if oid not in match_p2c:
             try_augment(oid, set())
 
+    # --- Strength improvement pass ---------------------------------------
+    # The augmenting loop above maximizes cardinality, but once a polygon
+    # has claimed a result through a weak stripped-variant edge, a later
+    # polygon with a strictly stronger edge to the same result can be
+    # left orphaned: its augmenting search fails because the weakly
+    # matched polygon has no alternative result to kick over to.
+    # (Reproduced with Maine 2026's RANGELEY PLT / RANGELEY/TWPS pair.)
+    # Two operations, iterated until stable; both preserve |match_c2p|:
+    #   (1) Pair swap: (A -> X, B -> Y) -> (A -> Y, B -> X) when both
+    #       new edges exist and total strength strictly increases.
+    #   (2) Stronger-edge steal: an unmatched polygon with a stronger
+    #       edge to a currently-matched result takes that result; the
+    #       displaced polygon tries to re-augment elsewhere.
+    # Entries changed by this pass get a '+swap' suffix on their
+    # MATCH_SOURCE labels so the audit trail distinguishes them.
+    edge_info = {}  # (oid, agg_idx) -> (strength, key, poly_src, csv_src)
+    for oid, edges in poly_adj.items():
+        for (agg_idx, strength, key_used, poly_src, csv_src) in edges:
+            edge_info[(oid, agg_idx)] = (strength, key_used, poly_src, csv_src)
+    res_adj_sorted = defaultdict(list)  # agg_idx -> [(strength, oid, key, poly_src, csv_src), ...]
+    for oid, edges in poly_adj.items():
+        for (agg_idx, strength, key_used, poly_src, csv_src) in edges:
+            res_adj_sorted[agg_idx].append((strength, oid, key_used, poly_src, csv_src))
+    for lst in res_adj_sorted.values():
+        lst.sort(key=lambda t: -t[0])
+
+    def _add_swap_tag(src: str) -> str:
+        return src if (not src or src.endswith("+swap")) else f"{src}+swap"
+
+    swap_pair_count = 0
+    swap_steal_count = 0
+    for _round in range(50):
+        did = False
+        # Op 1: pair swap
+        oids_now = list(match_p2c.keys())
+        for i in range(len(oids_now)):
+            a_oid = oids_now[i]
+            if a_oid not in match_p2c:
+                continue
+            a_agg = match_p2c[a_oid][0]
+            a_s = edge_info[(a_oid, a_agg)][0]
+            for j in range(i + 1, len(oids_now)):
+                b_oid = oids_now[j]
+                if b_oid not in match_p2c:
+                    continue
+                b_agg = match_p2c[b_oid][0]
+                b_s = edge_info[(b_oid, b_agg)][0]
+                ab = edge_info.get((a_oid, b_agg))
+                ba = edge_info.get((b_oid, a_agg))
+                if ab and ba and (ab[0] + ba[0]) > (a_s + b_s):
+                    match_p2c[a_oid] = (
+                        b_agg, ab[1],
+                        _add_swap_tag(ab[2]), _add_swap_tag(ab[3]),
+                    )
+                    match_p2c[b_oid] = (
+                        a_agg, ba[1],
+                        _add_swap_tag(ba[2]), _add_swap_tag(ba[3]),
+                    )
+                    match_c2p[b_agg] = a_oid
+                    match_c2p[a_agg] = b_oid
+                    swap_pair_count += 1
+                    did = True
+                    break
+            if did:
+                break
+        if did:
+            continue
+
+        # Op 2: stronger-edge steal via unmatched polygon
+        for agg_idx in list(match_c2p.keys()):
+            curr_oid = match_c2p[agg_idx]
+            curr_s = edge_info[(curr_oid, agg_idx)][0]
+            for (cand_s, cand_oid, cand_key, cand_ps, cand_cs) in res_adj_sorted[agg_idx]:
+                if cand_s <= curr_s:
+                    break  # sorted descending
+                if cand_oid == curr_oid or cand_oid in match_p2c:
+                    continue
+                # Perform the steal
+                match_p2c[cand_oid] = (
+                    agg_idx, cand_key,
+                    _add_swap_tag(cand_ps), _add_swap_tag(cand_cs),
+                )
+                match_c2p[agg_idx] = cand_oid
+                del match_p2c[curr_oid]
+                # Try to find curr_oid a new home (don't let it steal agg_idx back)
+                try_augment(curr_oid, {agg_idx})
+                swap_steal_count += 1
+                did = True
+                break
+            if did:
+                break
+        if not did:
+            break
+
     poly_key = {}
     poly_source = {}
     for p in poly_rows:
@@ -431,6 +525,15 @@ def max_bipartite_match_weighted(poly_rows, agg_df):
             arcpy.AddMessage(
                 f"Safety: dropped {dropped_edges} risky stripped-variant edge(s) "
                 f"shared by multiple polygons."
+            )
+        except Exception:
+            pass
+    if swap_pair_count or swap_steal_count:
+        try:
+            arcpy.AddMessage(
+                f"Strength improvement pass: {swap_pair_count} pair-swap(s), "
+                f"{swap_steal_count} stronger-edge steal(s). "
+                f"Affected rows carry '+swap' in MATCH_SOURCE."
             )
         except Exception:
             pass

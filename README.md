@@ -23,7 +23,12 @@ for a state, the tool:
    strongest-source edges preferred — natural PNAME↔PNAME matches land
    first, PR disambiguates PNAME collisions, and the stripped-form alts
    serve as last-resort fallbacks for town-reporting states where
-   conventions drift (e.g. `ALBANY TWP` ↔ `ALBANY TOWNSHIP`).
+   conventions drift (e.g. `ALBANY TWP` ↔ `ALBANY TOWNSHIP`). A follow-up
+   strength-improvement pass preserves cardinality while swapping or
+   reassigning pairs whose total edge strength can be strictly increased
+   (fixes cases like `RANGELEY PLT` losing to `RANGELEY/TWPS` on a weak
+   stripped edge). Rows changed by this pass carry a `+swap` suffix on
+   `MATCH_SOURCE` for auditing.
 4. Writes editable working artifacts (polygon FC + results table) to the Pro
    project's default GDB, each stamped with `MATCH_KEY` and `MATCH_STATUS`.
 5. Writes the joined deliverable feature class to

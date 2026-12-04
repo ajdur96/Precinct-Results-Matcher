@@ -104,6 +104,12 @@ no need to type them.
 ### `MATCH_STATUS` values
 
 - `MATCHED` — joined to exactly one polygon.
+- `MATCHED_MERGED` — intentionally-merged key (multiple polygons dissolved
+  together, multiple results aggregated together, or both). Promoted from a
+  `CONFLICT_DUP_*` status on refresh when the user sets
+  `EDIT_ACTION = 'DISSOLVE'` on at least one polygon of the key, or
+  `EDIT_ACTION = 'AGGREGATE'` on at least one result row. Counts as clean
+  for `COUNTY_HAS_ISSUES`.
 - `ORPHAN_RESULT` — result row with no polygon.
 - `ORPHAN_POLYGON` — polygon with no results.
 - `CONFLICT_DUP_POLY` — multiple polygons share one result row. Usually a
@@ -113,6 +119,28 @@ no need to type them.
   the input table has rows that should have aggregated together but didn't.
 - `CONFLICT_AMBIGUOUS` — multiple polygons AND multiple result rows under
   the same key.
+
+### Intentional merges via `EDIT_ACTION`
+
+Set on either working artifact to tell refresh that a shared `MATCH` value
+is intentional, not a conflict:
+
+- `DISSOLVE` on a polygon that you moved into a key already held by another
+  polygon — on refresh, all polygons sharing that key become `MATCHED_MERGED`
+  and the deliverable dissolves them into one feature. The host (the
+  polygon that already held the key, i.e. the one with blank `EDIT_ACTION`)
+  keeps its attributes; the others' geometry unions into the host, then
+  they're dropped from the deliverable. The working FC stays undissolved
+  so edits remain reversible.
+- `AGGREGATE` on a result row that you moved into a key already held by
+  another result — on refresh, both result rows become `MATCHED_MERGED` and
+  the deliverable sums their vote columns. Race `{RACE}_MARGIN` columns are
+  recomputed from the summed RV / DV / TOTAL (margins can't themselves be
+  summed).
+
+`MERGE_COUNT` on the deliverable (and working FC) reports how many source
+polygons were dissolved into each host feature. Deliverable + NOGEO rows
+still reconcile to the input table total.
 
 Polygons that were auto-dissolved get a `DISSOLVE_COUNT` field showing how
 many source polygons merged into that feature.

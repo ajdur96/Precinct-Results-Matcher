@@ -691,6 +691,56 @@ def classify_status(key: str, poly_count: int, res_count: int) -> str:
     return "MATCHED"
 
 
+def classify_with_merge(key, poly_count, res_count,
+                        poly_dissolve, res_aggregate):
+    """Extension of classify_status that honors EDIT_ACTION flags on
+    shared keys: a CONFLICT_DUP_POLY key promotes to MATCHED_MERGED when
+    any polygon on it carries EDIT_ACTION='DISSOLVE' (intent to merge
+    polygons); a CONFLICT_DUP_RESULT key promotes when any result on it
+    carries EDIT_ACTION='AGGREGATE' (intent to sum results); and a
+    CONFLICT_AMBIGUOUS key promotes only when both are flagged. Every
+    polygon and every result on a promoted key gets MATCHED_MERGED."""
+    base = classify_status(key, poly_count, res_count)
+    if base == "CONFLICT_DUP_POLY" and poly_dissolve and res_count >= 1:
+        return "MATCHED_MERGED"
+    if base == "CONFLICT_DUP_RESULT" and res_aggregate and poly_count >= 1:
+        return "MATCHED_MERGED"
+    if base == "CONFLICT_AMBIGUOUS" and poly_dissolve and res_aggregate:
+        return "MATCHED_MERGED"
+    return base
+
+
+def is_clean_status(status: str) -> bool:
+    """A status that should NOT trip COUNTY_HAS_ISSUES."""
+    return status in ("MATCHED", "MATCHED_MERGED")
+
+
+def race_margin_from_cols(result_cols):
+    """Reconstruct the {MARGIN_col: (TOTAL_col, RV_col, DV_col)} map for
+    use at deliverable-build time: when we sum vote columns across
+    aggregated result rows we must recompute race margins from the
+    summed RV / DV / TOTAL because margins can't themselves be summed.
+    Detects the election year from the result column prefixes."""
+    yy = None
+    for col in result_cols:
+        m = re.match(r"^g(\d{2})[a-z@]_", col.lower())
+        if m:
+            yy = m.group(1)
+            break
+    if not yy:
+        return {}
+    races = detect_races(result_cols, f"G{yy}")
+    out = {}
+    for info in races.values():
+        prefix = info.get("prefix")
+        if not prefix or not info.get("rv") or not info.get("dv"):
+            continue
+        out[f"{prefix}_MARGIN"] = (
+            f"{prefix}_TOTAL", info["rv"].upper(), info["dv"].upper()
+        )
+    return out
+
+
 # ---------- Toolbox ----------
 
 class Toolbox:
@@ -1140,7 +1190,8 @@ class MatchPrecincts:
             f"({n_pre - n_post} merged away)."
         )
 
-        # Add MATCH_KEY / MATCH_STATUS / PNAME_PR_MISMATCH
+        # Add MATCH_KEY / MATCH_STATUS / PNAME_PR_MISMATCH + EDIT_ACTION /
+        # MERGE_COUNT (section 1: intentional-merge support).
         work_fields = {f.name for f in arcpy.ListFields(work_fc)}
         add_batch = []
         if "MATCH" not in work_fields:
@@ -1149,6 +1200,10 @@ class MatchPrecincts:
             add_batch.append(["MATCH_STATUS", "TEXT", None, 25])
         if "PNAME_PR_MISMATCH" not in work_fields:
             add_batch.append(["PNAME_PR_MISMATCH", "SHORT"])
+        if "EDIT_ACTION" not in work_fields:
+            add_batch.append(["EDIT_ACTION", "TEXT", None, 30])
+        if "MERGE_COUNT" not in work_fields:
+            add_batch.append(["MERGE_COUNT", "SHORT"])
         add_fields_safe(work_fc, add_batch)
 
         # --- Max-weight bipartite matching ---
@@ -1340,6 +1395,8 @@ class MatchPrecincts:
             ["MATCH_SOURCE", "TEXT", None, 30],
             ["COUNTY_HAS_ISSUES", "SHORT"],
             ["SPLIT_COUNT", "SHORT"],
+            ["EDIT_ACTION", "TEXT", None, 30],
+            ["MERGE_COUNT", "SHORT"],
         ]
         result_field_specs = [[c.upper(), "LONG"] for c in result_cols]
         # Summary fields: TOTAL as LONG (big counts), MARGIN as DOUBLE (%).
@@ -1354,19 +1411,15 @@ class MatchPrecincts:
         # (polygon OR result) gets 1 on every row in that county. Used as the
         # map's definition query so you see affected precincts in context.
         bad_county_fips = set()
-        for oid, s in poly_status.items():
-            if s != "MATCHED":
-                # look up polygon's FIPS from poly_rows
-                pass
         poly_fips_by_oid = {p["oid"]: None for p in poly_rows}
         with arcpy.da.SearchCursor(work_fc, ["OID@", "FIPS"]) as cur:
             for oid, f in cur:
                 poly_fips_by_oid[oid] = fips5(f)
         for oid, s in poly_status.items():
-            if s != "MATCHED":
+            if not is_clean_status(s):
                 bad_county_fips.add(poly_fips_by_oid.get(oid) or "")
         for idx, s in res_status.items():
-            if s != "MATCHED":
+            if not is_clean_status(s):
                 bad_county_fips.add(agg.at[idx, "FIPS"])
         bad_county_fips.discard("")
 
@@ -1457,16 +1510,51 @@ class MatchPrecincts:
                 "without 'Refresh from edits' first."
             )
 
-        poly_counts = Counter()
-        with arcpy.da.SearchCursor(work_fc, ["MATCH"]) as cur:
-            for (k,) in cur:
-                poly_counts[k or ""] += 1
-        res_counts = Counter()
-        with arcpy.da.SearchCursor(work_tbl, ["MATCH"]) as cur:
-            for (k,) in cur:
-                res_counts[k or ""] += 1
+        # Migrate: add EDIT_ACTION + MERGE_COUNT if missing (pre-v7 working
+        # artifacts). Section 1 of TOOLBOX_CHANGES.md added them to first-
+        # run; a refresh of an older run needs them now.
+        fc_fields_now = {f.name for f in arcpy.ListFields(work_fc)}
+        migrate_fc = []
+        if "EDIT_ACTION" not in fc_fields_now:
+            migrate_fc.append(["EDIT_ACTION", "TEXT", None, 30])
+        if "MERGE_COUNT" not in fc_fields_now:
+            migrate_fc.append(["MERGE_COUNT", "SHORT"])
+        if migrate_fc:
+            add_fields_safe(work_fc, migrate_fc)
+        tbl_fields_now = {f.name for f in arcpy.ListFields(work_tbl)}
+        migrate_tbl = []
+        if "EDIT_ACTION" not in tbl_fields_now:
+            migrate_tbl.append(["EDIT_ACTION", "TEXT", None, 30])
+        if "MERGE_COUNT" not in tbl_fields_now:
+            migrate_tbl.append(["MERGE_COUNT", "SHORT"])
+        if migrate_tbl:
+            add_fields_safe(work_tbl, migrate_tbl)
 
-        # First pass: recompute status from current MATCH values
+        poly_counts = Counter()
+        poly_dissolve_keys = set()
+        with arcpy.da.SearchCursor(work_fc, ["MATCH", "EDIT_ACTION"]) as cur:
+            for k, ea in cur:
+                k = k or ""
+                poly_counts[k] += 1
+                if (ea or "").strip().upper() == "DISSOLVE":
+                    poly_dissolve_keys.add(k)
+        res_counts = Counter()
+        res_aggregate_keys = set()
+        with arcpy.da.SearchCursor(work_tbl, ["MATCH", "EDIT_ACTION"]) as cur:
+            for k, ea in cur:
+                k = k or ""
+                res_counts[k] += 1
+                if (ea or "").strip().upper() == "AGGREGATE":
+                    res_aggregate_keys.add(k)
+
+        def _classify(k, pc, rc):
+            return classify_with_merge(
+                k, pc, rc,
+                k in poly_dissolve_keys,
+                k in res_aggregate_keys,
+            )
+
+        # First pass: recompute status from current MATCH + EDIT_ACTION
         poly_status_by_oid = {}
         with arcpy.da.UpdateCursor(
                 work_fc, ["OID@", "FIPS", "MATCH", "MATCH_STATUS"]) as cur:
@@ -1474,7 +1562,7 @@ class MatchPrecincts:
                 k = row[2] or ""
                 pc = poly_counts.get(k, 0)
                 rc = res_counts.get(k, 0)
-                s = classify_status(k, pc, rc) if pc > 0 else "ORPHAN_POLYGON"
+                s = _classify(k, pc, rc) if pc > 0 else "ORPHAN_POLYGON"
                 poly_status_by_oid[row[0]] = (fips5(row[1]), s)
                 cur.updateRow([row[0], row[1], row[2], s])
 
@@ -1485,17 +1573,26 @@ class MatchPrecincts:
                 k = row[2] or ""
                 pc = poly_counts.get(k, 0)
                 rc = res_counts.get(k, 0)
-                s = classify_status(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
+                s = _classify(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
                 res_status_rows.append((row[0], fips5(row[1]), s))
                 cur.updateRow([row[0], row[1], row[2], s])
 
-        # Second pass: rebuild COUNTY_HAS_ISSUES on both sides
+        merged_total = sum(1 for _, (_, s) in poly_status_by_oid.items()
+                           if s == "MATCHED_MERGED")
+        if merged_total:
+            arcpy.AddMessage(
+                f"Refresh: {merged_total} polygon(s) classified as "
+                "MATCHED_MERGED via EDIT_ACTION."
+            )
+
+        # Second pass: rebuild COUNTY_HAS_ISSUES on both sides. MATCHED_MERGED
+        # keys are intentional and don't trip the issues flag.
         bad_county_fips = set()
         for oid, (f5, s) in poly_status_by_oid.items():
-            if s != "MATCHED":
+            if not is_clean_status(s):
                 bad_county_fips.add(f5)
         for oid, f5, s in res_status_rows:
-            if s != "MATCHED":
+            if not is_clean_status(s):
                 bad_county_fips.add(f5)
         bad_county_fips.discard("")
 
@@ -1744,7 +1841,7 @@ class MatchPrecincts:
         "MATCH_STATUS", "MATCH_SOURCE", "BASE_PNAME", "BASE_PR",
         "DISSOLVE_COUNT", "PNAME_PR_MISMATCH", "PRIOR_PNAME", "PRIOR_PR",
         "PRIOR_KEY", "PRIOR_NAME_KEY", "PRIOR_FIPS_DIFFERS",
-        "COUNTY_HAS_ISSUES",
+        "COUNTY_HAS_ISSUES", "EDIT_ACTION",
     )
 
     def _build_joined_and_report(self, work_fc, work_tbl, joined_fc,
@@ -1756,9 +1853,151 @@ class MatchPrecincts:
 
         result_fields_upper = [c.upper() for c in result_cols]
 
+        # --- Section 1: intentional merges on MATCHED_MERGED keys -----------
+        # Read EDIT_ACTION-flagged merge intent from both working artifacts
+        # BEFORE dropping diagnostics or joining results. Dissolve polygon
+        # geometry on the deliverable (not the working FC -- working stays
+        # undissolved so edits remain reversible), host polygon survives.
+        fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
+        has_edit_action_fc = "EDIT_ACTION" in fc_fields
+        has_edit_action_tbl = "EDIT_ACTION" in tbl_fields
+
+        # Build poly merge groups: key -> {oid -> (shape, edit_action)}
+        poly_merge_groups = defaultdict(dict)
+        if has_edit_action_fc:
+            with arcpy.da.SearchCursor(
+                joined_fc,
+                ["OID@", "MATCH", "MATCH_STATUS", "EDIT_ACTION", "SHAPE@"],
+            ) as cur:
+                for oid, mk, status, ea, shape in cur:
+                    if status == "MATCHED_MERGED" and mk:
+                        poly_merge_groups[mk][oid] = (
+                            shape, (ea or "").strip().upper()
+                        )
+
+        # For each merged key with multiple polygons, dissolve into a host.
+        # Host preference: polygon with blank EDIT_ACTION (the pre-edit
+        # holder of the key), else lowest OID.
+        host_by_key = {}
+        host_union = {}  # host_oid -> (union_shape, count)
+        oids_to_delete = set()
+        for mk, rows in poly_merge_groups.items():
+            if len(rows) < 2:
+                continue
+            blank_hosts = sorted(
+                oid for oid, (_, ea) in rows.items() if not ea
+            )
+            host_oid = blank_hosts[0] if blank_hosts else min(rows.keys())
+            host_by_key[mk] = host_oid
+            shapes = [s for _, (s, _) in rows.items() if s is not None]
+            if not shapes:
+                continue
+            union_shape = shapes[0]
+            for s in shapes[1:]:
+                try:
+                    union_shape = union_shape.union(s)
+                except Exception as e:
+                    arcpy.AddWarning(
+                        f"Could not union geometry for merged key {mk!r}: {e}"
+                    )
+            host_union[host_oid] = (union_shape, len(rows))
+            for oid in rows:
+                if oid != host_oid:
+                    oids_to_delete.add(oid)
+
+        # Apply host geometry + MERGE_COUNT, then delete the non-host rows.
+        if host_union:
+            has_merge_count = "MERGE_COUNT" in {
+                f.name for f in arcpy.ListFields(joined_fc)
+            }
+            upd_fields = ["OID@", "SHAPE@"]
+            if has_merge_count:
+                upd_fields.append("MERGE_COUNT")
+            with arcpy.da.UpdateCursor(joined_fc, upd_fields) as cur:
+                for row in cur:
+                    if row[0] in host_union:
+                        shp, cnt = host_union[row[0]]
+                        new_row = [row[0], shp]
+                        if has_merge_count:
+                            new_row.append(cnt)
+                        cur.updateRow(new_row)
+        if oids_to_delete:
+            with arcpy.da.UpdateCursor(joined_fc, ["OID@"]) as cur:
+                for row in cur:
+                    if row[0] in oids_to_delete:
+                        cur.deleteRow()
+            arcpy.AddMessage(
+                f"Dissolved {len(host_union)} merged polygon group(s) "
+                f"({len(oids_to_delete)} polygon(s) collapsed into hosts)."
+            )
+
+        # Collect which race summary columns exist on the working table so we
+        # join them onto the deliverable alongside the result columns.
+        work_tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
+        summary_cols = [c for c in work_tbl_fields
+                        if re.fullmatch(r"(PRES|SEN|HOUSE|GOV|SPSEN|SPHOUSE)"
+                                        r"_(TOTAL|MARGIN)", c)]
+        join_cols = result_fields_upper + summary_cols
+
+        # Pre-sum vote columns across MATCHED_MERGED aggregate groups: a key
+        # with multiple result rows flagged AGGREGATE needs its votes
+        # collapsed BEFORE the join, since JoinField would otherwise pick an
+        # arbitrary row. Race margins can't be summed, so we recompute them
+        # from the summed RV / DV / TOTAL. For non-aggregated MATCHED_MERGED
+        # keys (single result, multi-poly) the regular join suffices.
+        agg_summed_values = {}  # match_key -> {col: summed_value}
+        margin_map = race_margin_from_cols(result_cols)
+        if has_edit_action_tbl:
+            agg_groups = defaultdict(list)  # match_key -> list of {col: val}
+            read_fields = ["MATCH", "MATCH_STATUS", "EDIT_ACTION"] + join_cols
+            with arcpy.da.SearchCursor(work_tbl, read_fields) as cur:
+                for row in cur:
+                    mk = row[0] or ""
+                    status = row[1]
+                    ea = (row[2] or "").strip().upper()
+                    if status != "MATCHED_MERGED" or not mk:
+                        continue
+                    agg_groups[mk].append((ea, dict(zip(join_cols, row[3:]))))
+            for mk, rows in agg_groups.items():
+                if len(rows) < 2:
+                    continue
+                if not any(ea == "AGGREGATE" for ea, _ in rows):
+                    continue
+                summed = {}
+                for col in join_cols:
+                    if col.endswith("_MARGIN"):
+                        continue
+                    total = 0
+                    for _, vals in rows:
+                        v = vals.get(col)
+                        if v is None:
+                            continue
+                        try:
+                            total += v
+                        except TypeError:
+                            pass
+                    summed[col] = total
+                # Recompute race margins from summed RV / DV / TOTAL.
+                for margin_col, (total_col, rv_col, dv_col) in margin_map.items():
+                    if margin_col not in join_cols:
+                        continue
+                    t = summed.get(total_col, 0)
+                    rv = summed.get(rv_col, 0) or 0
+                    dv = summed.get(dv_col, 0) or 0
+                    if t and t > 0:
+                        summed[margin_col] = round((rv - dv) / t * 100.0, 3)
+                    else:
+                        summed[margin_col] = 0
+                agg_summed_values[mk] = summed
+            if agg_summed_values:
+                arcpy.AddMessage(
+                    f"Aggregated {len(agg_summed_values)} merged result "
+                    "group(s) into their host polygons."
+                )
+
         # Drop internal / working-only columns so the deliverable schema
-        # matches the legacy convention (original shapefile fields + MATCH +
-        # joined results + computed totals/margins + NOGEO).
+        # matches the legacy convention.
         joined_existing = {f.name for f in arcpy.ListFields(joined_fc)}
         drop_now = [f for f in self.DIAGNOSTIC_FIELDS if f in joined_existing]
         if drop_now:
@@ -1769,20 +2008,14 @@ class MatchPrecincts:
                     f"Could not drop diagnostic fields from deliverable: {e}"
                 )
 
-        # Collect which race summary columns exist on the working table so we
-        # join them onto the deliverable alongside the result columns.
-        work_tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
-        summary_cols = [c for c in work_tbl_fields
-                        if re.fullmatch(r"(PRES|SEN|HOUSE|GOV|SPSEN|SPHOUSE)"
-                                        r"_(TOTAL|MARGIN)", c)]
-        join_cols = result_fields_upper + summary_cols
-
-        # Only MATCHED results contribute to the deliverable's joined columns.
+        # MATCHED and MATCHED_MERGED both contribute to the deliverable's
+        # joined columns.
         matched_view = "_matched_results_view"
         if arcpy.Exists(matched_view):
             arcpy.management.Delete(matched_view)
         arcpy.management.MakeTableView(
-            work_tbl, matched_view, "MATCH_STATUS = 'MATCHED'"
+            work_tbl, matched_view,
+            "MATCH_STATUS IN ('MATCHED', 'MATCHED_MERGED')",
         )
         try:
             arcpy.management.JoinField(
@@ -1797,6 +2030,23 @@ class MatchPrecincts:
                 arcpy.management.Delete(matched_view)
             except Exception:
                 pass
+
+        # Post-join: overwrite aggregated-group rows with the pre-summed
+        # values so the deliverable carries the merged totals, not whichever
+        # row the join happened to pick.
+        if agg_summed_values:
+            upd_fields = ["MATCH"] + join_cols
+            with arcpy.da.UpdateCursor(joined_fc, upd_fields) as cur:
+                for row in cur:
+                    mk = row[0] or ""
+                    summed = agg_summed_values.get(mk)
+                    if not summed:
+                        continue
+                    new_row = list(row)
+                    for i, col in enumerate(join_cols, start=1):
+                        if col in summed:
+                            new_row[i] = summed[col]
+                    cur.updateRow(new_row)
 
         # Add NOGEO column (empty for matched polygons, 'Y' for null-geometry
         # orphan rows appended below).

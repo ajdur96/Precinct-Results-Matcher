@@ -70,7 +70,9 @@ def norm_pname(s) -> str:
 _BALLOT_SUFFIX_RE = re.compile(r"-[A-Z]{2}$")
 _SUBPRECINCT_SUFFIX_RE = re.compile(r"\s+\d+-\d+.*$")
 _TOWN_SUFFIX_RES = [
+    re.compile(r"\s+TOWNSHIPS$"),
     re.compile(r"\s+TOWNSHIP$"),
+    re.compile(r"\s+TWPS$"),
     re.compile(r"\s+TWP$"),
     re.compile(r"\s+UNORGANIZED$"),
     re.compile(r"\s+UT$"),
@@ -78,6 +80,27 @@ _TOWN_SUFFIX_RES = [
     re.compile(r"\s+PLT$"),
     re.compile(r"\s+GORE$"),
 ]
+
+
+def _clean_variant(n: str) -> str:
+    """Produce the `_clean` alt variant key from an already-norm'd name:
+    remove internal apostrophes, replace periods with spaces (so "ST."
+    and "ST. " and "ST.GEORGE" all parse the same way), collapse runs of
+    whitespace within each dash segment, and expand a leading two-letter
+    "ST " to "SAINT " ONLY as the first word of a segment with at least
+    two words. A lone or trailing "ST" is left alone (usually STREET).
+    Returns "" if the result is identical to the input."""
+    if not n:
+        return ""
+    s = n.replace("'", "").replace(".", " ")
+    out_segs = []
+    for seg in s.split("-"):
+        parts = seg.split()
+        if len(parts) >= 2 and parts[0] == "ST":
+            parts[0] = "SAINT"
+        out_segs.append(" ".join(parts))
+    cleaned = "-".join(out_segs)
+    return cleaned if cleaned != n else ""
 
 
 def strip_ballot_suffix(s: str) -> str:
@@ -94,8 +117,14 @@ def name_variants(raw, source_label, enable_aggressive=False):
 
       * `<source>`          - canonical base (highest-priority candidate)
       * `<source>_nosuffix` - strips common town suffixes
-                              (TOWNSHIP, TWP, UNORGANIZED, UT, PLANTATION,
-                              PLT, GORE). Low collision risk; always on.
+                              (TOWNSHIP(S), TWP(S), UNORGANIZED, UT,
+                              PLANTATION, PLT, GORE). Low collision risk;
+                              always on.
+      * `<source>_clean`    - internal apostrophes stripped, periods
+                              normalized to spaces, leading "ST " expanded
+                              to "SAINT " ("SWAN'S ISLAND" -> "SWANS
+                              ISLAND"; "ST. GEORGE" -> "SAINT GEORGE").
+                              Low collision risk; always on.
       * `<source>_nosubp`   - strips a trailing " N-N" sub-precinct suffix
                               ("LEWISTON 1-1" -> "LEWISTON"). High
                               collision risk for precinct-reporting states
@@ -124,6 +153,11 @@ def name_variants(raw, source_label, enable_aggressive=False):
             out.append((m, f"{source_label}_nosuffix"))
             seen.add(m)
             break
+
+    cleaned = _clean_variant(n)
+    if cleaned and cleaned not in seen:
+        out.append((cleaned, f"{source_label}_clean"))
+        seen.add(cleaned)
 
     if enable_aggressive:
         m = _SUBPRECINCT_SUFFIX_RE.sub("", n).strip()

@@ -23,7 +23,9 @@ for a state, the tool:
    strongest-source edges preferred — natural PNAME↔PNAME matches land
    first, PR disambiguates PNAME collisions, and the stripped-form alts
    serve as last-resort fallbacks for town-reporting states where
-   conventions drift (e.g. `ALBANY TWP` ↔ `ALBANY TOWNSHIP`). A follow-up
+   conventions drift (e.g. `ALBANY TWP` ↔ `ALBANY TOWNSHIP`,
+   `ATKINSON TWP` ↔ `ATKINSON TWPS`, `SWAN'S ISLAND` ↔ `SWANS ISLAND`,
+   `ST. GEORGE` ↔ `SAINT GEORGE`). A follow-up
    strength-improvement pass preserves cardinality while swapping or
    reassigning pairs whose total edge strength can be strictly increased
    (fixes cases like `RANGELEY PLT` losing to `RANGELEY/TWPS` on a weak

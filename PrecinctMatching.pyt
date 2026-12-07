@@ -196,7 +196,22 @@ def add_fields_safe(table, batch):
             "re-running."
         )
 
-    existing = {f.name.upper() for f in arcpy.ListFields(table)}
+    # The same schema lock that broke the batch add can poison arcpy's
+    # workspace cache so ListFields reports the table as missing. Clear
+    # it; if ListFields still fails, proceed with an empty dedupe set and
+    # let per-field AddField's try/except swallow any duplicates.
+    try:
+        arcpy.management.ClearWorkspaceCache(os.path.dirname(str(table)))
+    except Exception:
+        pass
+    try:
+        existing = {f.name.upper() for f in arcpy.ListFields(table)}
+    except Exception as le:
+        arcpy.AddWarning(
+            f"  ListFields on {os.path.basename(str(table))} failed ({le}); "
+            "attempting each field blind."
+        )
+        existing = set()
     for fld in batch:
         name = fld[0]
         ftype = fld[1]

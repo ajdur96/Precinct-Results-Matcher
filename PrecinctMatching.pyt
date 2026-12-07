@@ -896,7 +896,16 @@ class MatchPrecincts:
         )
         p_export_shp.value = False
 
-        return [p_tbl, p_shp, p_elec, p_refresh, p_prior, p_export_shp]
+        p_review = arcpy.Parameter(
+            displayName="Write review exports (stripped CSVs for the match-review skill)",
+            name="write_review_exports",
+            datatype="GPBoolean",
+            parameterType="Optional",
+            direction="Input",
+        )
+        p_review.value = False
+
+        return [p_tbl, p_shp, p_elec, p_refresh, p_prior, p_export_shp, p_review]
 
     def isLicensed(self):
         return True
@@ -910,10 +919,12 @@ class MatchPrecincts:
         refresh = bool(parameters[3].value)
         prior_input = parameters[4].valueAsText if parameters[4].value else None
         export_shp = bool(parameters[5].value) if len(parameters) > 5 else False
+        write_review = bool(parameters[6].value) if len(parameters) > 6 else False
 
-        # Stash on self so _build_joined_and_report can trigger the export
+        # Stash on self so _build_joined_and_report can trigger the export(s)
         # after rebuilding the deliverable in both initial and refresh paths.
         self._export_shp = export_shp
+        self._write_review = write_review
         self._state = None
         self._year = None
         self._gdb_folder = None
@@ -2083,8 +2094,11 @@ class MatchPrecincts:
                 if oid != host_oid:
                     oids_to_delete.add(oid)
 
-        # Apply host geometry + MERGE_COUNT, then delete the non-host rows.
-        if host_union:
+        # Apply host geometry + MERGE_COUNT and drop non-host rows in a
+        # SINGLE UpdateCursor pass. Each separate pass over a 500-row FC
+        # in Pro costs ~10-30s of commit overhead, so we fold both
+        # operations into one iteration.
+        if host_union or oids_to_delete:
             has_merge_count = "MERGE_COUNT" in {
                 f.name for f in arcpy.ListFields(joined_fc)
             }
@@ -2093,17 +2107,16 @@ class MatchPrecincts:
                 upd_fields.append("MERGE_COUNT")
             with arcpy.da.UpdateCursor(joined_fc, upd_fields) as cur:
                 for row in cur:
-                    if row[0] in host_union:
-                        shp, cnt = host_union[row[0]]
-                        new_row = [row[0], shp]
+                    oid = row[0]
+                    if oid in oids_to_delete:
+                        cur.deleteRow()
+                        continue
+                    if oid in host_union:
+                        shp, cnt = host_union[oid]
+                        new_row = [oid, shp]
                         if has_merge_count:
                             new_row.append(cnt)
                         cur.updateRow(new_row)
-        if oids_to_delete:
-            with arcpy.da.UpdateCursor(joined_fc, ["OID@"]) as cur:
-                for row in cur:
-                    if row[0] in oids_to_delete:
-                        cur.deleteRow()
             arcpy.AddMessage(
                 f"Dissolved {len(host_union)} merged polygon group(s) "
                 f"({len(oids_to_delete)} polygon(s) collapsed into hosts)."
@@ -2233,38 +2246,34 @@ class MatchPrecincts:
                     mk, dict(zip(join_cols, row[2:]))
                 )
 
-        # Write via UpdateCursor in one pass.
+        # Write via UpdateCursor in one pass. Fold the aggregated-group
+        # overwrite (MATCHED_MERGED keys with multiple result rows summed
+        # together) into the same pass so we only iterate the deliverable
+        # FC once.
         upd_fields = ["MATCH"] + join_cols
         with arcpy.da.UpdateCursor(joined_fc, upd_fields) as cur:
             for row in cur:
-                vals = matched_values.get(row[0])
-                if not vals:
+                mk = row[0] or ""
+                vals = matched_values.get(mk)
+                summed = agg_summed_values.get(mk)
+                if not vals and not summed:
                     continue
                 new_row = list(row)
                 for i, col in enumerate(join_cols, start=1):
-                    new_row[i] = vals.get(col, row[i])
+                    # Aggregated sum wins over the join-picked row's value
+                    # on MATCHED_MERGED aggregate keys.
+                    if summed is not None and col in summed:
+                        new_row[i] = summed[col]
+                    elif vals is not None and col in vals:
+                        new_row[i] = vals[col]
                 cur.updateRow(new_row)
         arcpy.AddMessage(
             f"    [join results] {time.perf_counter() - _t_join:.1f}s "
             f"({len(matched_values)} key(s))"
         )
 
-        # Post-join: overwrite aggregated-group rows with the pre-summed
-        # values so the deliverable carries the merged totals, not whichever
-        # row the join happened to pick.
-        if agg_summed_values:
-            upd_fields = ["MATCH"] + join_cols
-            with arcpy.da.UpdateCursor(joined_fc, upd_fields) as cur:
-                for row in cur:
-                    mk = row[0] or ""
-                    summed = agg_summed_values.get(mk)
-                    if not summed:
-                        continue
-                    new_row = list(row)
-                    for i, col in enumerate(join_cols, start=1):
-                        if col in summed:
-                            new_row[i] = summed[col]
-                    cur.updateRow(new_row)
+        # (The aggregated-group overwrite is folded into the join-write
+        # pass above so we don't re-walk the deliverable FC a second time.)
 
         # Add NOGEO column (empty for matched polygons, 'Y' for null-geometry
         # orphan rows appended below).
@@ -2283,6 +2292,13 @@ class MatchPrecincts:
 
         if getattr(self, "_export_shp", False):
             self._export_shapefile(joined_fc)
+
+        if getattr(self, "_write_review", False):
+            _t_review = time.perf_counter()
+            self._write_review_exports(work_fc, work_tbl, result_cols)
+            arcpy.AddMessage(
+                f"    [review exports] {time.perf_counter() - _t_review:.1f}s"
+            )
 
     def _export_shapefile(self, joined_fc):
         """Write the deliverable FC as a shapefile at the legacy path pattern
@@ -2387,6 +2403,64 @@ class MatchPrecincts:
                 arcpy.management.Delete(nogeo_view)
             except Exception:
                 pass
+
+    def _write_review_exports(self, work_fc, work_tbl, result_cols):
+        """Write stripped CSVs next to the match report for the
+        precinct-match-review skill: {STATE}_{YR}_ReviewResults.csv and
+        {STATE}_{YR}_ReviewPolygons.csv. Every row (not filtered to
+        COUNTY_HAS_ISSUES=1) with identity + diagnostic fields, no vote
+        columns and no race TOTAL/MARGIN. OBJECTID is included on the
+        polygon export so the skill can point at specific features."""
+        state = getattr(self, "_state", None)
+        year = getattr(self, "_year", None)
+        gdb_folder = getattr(self, "_gdb_folder", None)
+        if not state or not year or gdb_folder is None:
+            arcpy.AddWarning(
+                "Review exports skipped: output path metadata missing."
+            )
+            return
+
+        # Field filters: skip result (vote) columns and race summary cols.
+        result_set = {c.upper() for c in result_cols}
+        race_rx = re.compile(
+            r"^(PRES|SEN|HOUSE|GOV|SPSEN|SPHOUSE)_(TOTAL|MARGIN)$"
+        )
+
+        def _is_vote_or_race(fname):
+            up = fname.upper()
+            return up in result_set or race_rx.fullmatch(up) is not None
+
+        # ---- ReviewResults.csv ----
+        results_path = gdb_folder / f"{state}_{year}_ReviewResults.csv"
+        tbl_fields = [
+            f.name for f in arcpy.ListFields(work_tbl)
+            if f.type not in ("Geometry", "Blob", "Raster")
+            and not _is_vote_or_race(f.name)
+        ]
+        with arcpy.da.SearchCursor(work_tbl, tbl_fields) as cur, \
+                open(results_path, "w", newline="", encoding="utf-8") as fh:
+            w = _csv.writer(fh)
+            w.writerow(tbl_fields)
+            for row in cur:
+                w.writerow(["" if v is None else v for v in row])
+        arcpy.AddMessage(f"Wrote review results CSV: {results_path}")
+
+        # ---- ReviewPolygons.csv ----
+        polys_path = gdb_folder / f"{state}_{year}_ReviewPolygons.csv"
+        fc_fields = [
+            f.name for f in arcpy.ListFields(work_fc)
+            if f.type not in ("Geometry", "Blob", "Raster")
+        ]
+        # Prepend OBJECTID (OID@) so the skill has a stable row id.
+        read_fields = ["OID@"] + fc_fields
+        header = ["OBJECTID"] + fc_fields
+        with arcpy.da.SearchCursor(work_fc, read_fields) as cur, \
+                open(polys_path, "w", newline="", encoding="utf-8") as fh:
+            w = _csv.writer(fh)
+            w.writerow(header)
+            for row in cur:
+                w.writerow(["" if v is None else v for v in row])
+        arcpy.AddMessage(f"Wrote review polygons CSV: {polys_path}")
 
     def _append_nogeo_orphan_rows(self, joined_fc, work_tbl, join_cols):
         """Insert one null-geometry row per ORPHAN_RESULT record on the

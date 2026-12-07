@@ -32,7 +32,7 @@ for a state, the tool:
    stripped edge). Rows changed by this pass carry a `+swap` suffix on
    `MATCH_SOURCE` for auditing.
 4. Writes editable working artifacts (polygon FC + results table) to the Pro
-   project's default GDB, each stamped with `MATCH_KEY` and `MATCH_STATUS`.
+   project's default GDB, each stamped with `MATCH` and `MATCH_STATUS`.
 5. Writes the joined deliverable feature class to
    `R:\PrecinctDev{YR}\Results\PrecinctResults{YR}.gdb` (creating the folder
    and GDB if they don't exist). Only `MATCHED` rows contribute result columns
@@ -40,7 +40,7 @@ for a state, the tool:
    double-count.
 6. Writes a reconciliation CSV `{STATE}_{YR}_MatchReport.csv` next to the GDB.
 7. Adds the working FC + results table + report to the active map with a live
-   join on `MATCH_KEY` and definition queries filtered to
+   join on `MATCH` and definition queries filtered to
    `MATCH_STATUS <> 'MATCHED'` so problems show first.
 
 Rows in the input table that can't be matched to a polygon are kept in the
@@ -78,6 +78,7 @@ Open the **Match Precinct Results to Geometry** tool:
 | Refresh from edits | Leave unchecked on first run |
 | Previous matched precincts (optional) | Prior-election matched-results feature layer (e.g. `WY_2024_Results`). When supplied, adds prior-year context to help resolve orphans without changing auto-match assignments, **and** narrows the retained result-column schema to match the prior FC's (year-translated) so the deliverable schema stays stable across elections. |
 | Also export deliverable as shapefile | When checked, writes the deliverable to `R:\PrecinctDev{YR}\Results\{STATE}_{YR}_Results.shp` (legacy naming) in addition to the GDB FC. The export runs after every build (initial and refresh). If Pro drops null-geometry orphan rows during the shapefile conversion, the tool writes a sibling `{STATE}_{YR}_Results_Orphans.dbf` so sum(shapefile) + sum(orphan dbf) still equals the input table total. |
+| Write review exports | When checked, writes two stripped CSVs next to the match report: `{STATE}_{YR}_ReviewResults.csv` (every row from the working results table — identity + status/diagnostic fields, no vote columns and no race TOTAL/MARGIN) and `{STATE}_{YR}_ReviewPolygons.csv` (every row from the working polygon FC including `OBJECTID` + every diagnostic field). Feeds the `precinct-match-review` skill. Runs on first run and refresh. |
 
 The state code and year come from the input table's `sta` and `yr` columns;
 no need to type them.
@@ -87,7 +88,7 @@ no need to type them.
 1. **First run** (Refresh unchecked) — auto-matches, writes all four outputs,
    adds the working FC + results table to the active map with a live join.
 2. **Manually review** — the layers are filtered to non-`MATCHED` rows. Edit
-   `MATCH_KEY` on an unmatched polygon or an unmatched result row until the
+   `MATCH` on an unmatched polygon or an unmatched result row until the
    join shows what you expect.
 3. **Re-run with Refresh from edits checked** — honors your edits, rebuilds
    the deliverable FC and match report. No auto-match overwrites your work.
@@ -96,7 +97,7 @@ no need to type them.
 
 | Path | What it is |
 | --- | --- |
-| `{defaultGDB}\{STATE}_{YR}_WorkingPrecincts` | Polygon FC, editable, with `MATCH_KEY` and `MATCH_STATUS` |
+| `{defaultGDB}\{STATE}_{YR}_WorkingPrecincts` | Polygon FC, editable, with `MATCH` and `MATCH_STATUS` |
 | `{defaultGDB}\{STATE}_{YR}_WorkingResults` | Results table, editable, same stamp fields |
 | `R:\PrecinctDev{YR}\Results\PrecinctResults{YR}.gdb\{STATE}_{YR}_PrecinctResults` | Joined deliverable feature class — original shapefile fields + `MATCH` + joined result columns + `{RACE}_TOTAL` / `{RACE}_MARGIN` for PRES / SEN / HOUSE / GOV / SPSEN when the race has both an R and a D column. Includes null-geometry rows with `NOGEO='Y'` for result rows that couldn't be matched to a polygon, so totals reconcile to the input table. |
 | `R:\PrecinctDev{YR}\Results\{STATE}_{YR}_MatchReport.csv` | Per-row reconciliation report |
@@ -114,7 +115,7 @@ no need to type them.
 - `ORPHAN_POLYGON` — polygon with no results.
 - `CONFLICT_DUP_POLY` — multiple polygons share one result row. Usually a
   "didn't fully dissolve" case; decide whether to further merge polygons or
-  disambiguate `MATCH_KEY`.
+  disambiguate `MATCH`.
 - `CONFLICT_DUP_RESULT` — multiple result rows share one polygon. Usually
   the input table has rows that should have aggregated together but didn't.
 - `CONFLICT_AMBIGUOUS` — multiple polygons AND multiple result rows under
@@ -142,13 +143,36 @@ is intentional, not a conflict:
 polygons were dissolved into each host feature. Deliverable + NOGEO rows
 still reconcile to the input table total.
 
-Polygons that were auto-dissolved get a `DISSOLVE_COUNT` field showing how
-many source polygons merged into that feature.
+### Diagnostic fields on the working FC
 
-Polygons whose base PNAME and base PR disagree get `PNAME_PR_MISMATCH = 1`
-on the working FC. Filter to this to see cases where the source shapefile
-is internally inconsistent (e.g. PNAME was edited without updating PR,
-or the county uses different conventions for the two fields).
+- `DISSOLVE_COUNT` — how many source polygons the auto-dissolve step
+  (during first-run matching) collapsed into this feature.
+- `SPLIT_COUNT` — on the working results table: how many input-table
+  rows aggregated into this precinct record.
+- `MERGE_COUNT` — on the working FC and the deliverable: how many
+  source polygons were intentionally dissolved into this feature on a
+  `MATCHED_MERGED` key (see **Intentional merges via `EDIT_ACTION`**).
+- `PNAME_PR_MISMATCH` — 1 when a polygon's base PNAME and base PR
+  canonicalize to different keys. Filter to this to see cases where
+  the source shapefile is internally inconsistent (PNAME edited
+  without updating PR, or county uses different conventions for the
+  two fields).
+- `MATCH_SOURCE` — which variant source won the auto-match (`pname`,
+  `pr`, `pname_clean`, `pname_nosuffix`, `vf_pname_nosubp`, …).
+  Carries a `+swap` suffix when the post-match strength-improvement
+  pass changed the pairing.
+- `COUNTY_HAS_ISSUES` — 1 on every record in a county that holds at
+  least one non-clean (not `MATCHED` and not `MATCHED_MERGED`) record.
+  Drives the map's definition query so you see affected precincts in
+  context.
+- `SUGGEST_KEY` / `SUGGEST_REASON` — advisory hints for orphan
+  polygons that match a composite-result tail segment (see
+  **Composite host suggestions**).
+- `EDIT_ACTION` — user- or skill-settable intent flag; see
+  **Intentional merges via `EDIT_ACTION`**.
+- `PRIOR_PNAME` / `PRIOR_PR` / `PRIOR_KEY` / `PRIOR_NAME_KEY` /
+  `PRIOR_FIPS_DIFFERS` — written when a previous-election layer is
+  supplied; see **Prior-election hints**.
 
 ### Composite host suggestions
 

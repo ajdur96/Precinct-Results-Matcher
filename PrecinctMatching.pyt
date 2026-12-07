@@ -40,6 +40,7 @@ from __future__ import annotations
 import csv as _csv
 import os
 import re
+import sys
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
@@ -47,6 +48,48 @@ from pathlib import Path
 
 import arcpy
 import pandas as pd
+
+# Pick up matchnorm.py sitting next to this .pyt. Avery copies both files
+# into the Virtual Desktop install folder; without matchnorm.py the toolbox
+# can't load (and the precinct-match-review skill couldn't share any of
+# the same normalizers).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from matchnorm import (
+        MATCH_KEY_LEN,
+        MATCH_KEY_SEPARATOR,
+        RACE_PREFIXES,
+        RISKY_SOURCE_SUFFIXES,
+        base_key,
+        classify_status,
+        classify_with_merge,
+        composite_tail_segments,
+        detect_races,
+        fips5,
+        is_clean_status,
+        max_bipartite_match_weighted,
+        name_variants,
+        norm_pname,
+        polygon_name_variants,
+        race_margin_from_cols,
+        race_summary_columns,
+        strip_ballot_suffix,
+        _clean_prior_pname,
+        _clean_variant,
+        _edge_strength,
+        _is_prior_placeholder,
+        _is_risky_source,
+        _PRIMARY_SOURCE_LABELS,
+        _PRIOR_PLACEHOLDER_PREFIXES,
+        _SUBPRECINCT_SUFFIX_RE,
+        _TOWN_SUFFIX_RES,
+    )
+except ImportError as _imp_err:
+    raise ImportError(
+        "PrecinctMatching.pyt requires matchnorm.py in the same folder. "
+        "Copy matchnorm.py from the Precinct-Results-Matcher repo alongside "
+        f"the .pyt and reload the toolbox. ({_imp_err})"
+    )
 
 
 @contextmanager
@@ -67,212 +110,14 @@ def phase_timer(label):
 
 EXPECTED_CSV_COLUMNS = ["sta", "yr", "fips", "cname", "pname", "vf_pname"]
 EXPECTED_SHP_FIELDS = ["FIPS", "CNAME", "PNAME", "PR"]
-MATCH_KEY_LEN = 150
 
 
 # ---------- Normalization helpers ----------
-
-def norm_pname(s) -> str:
-    """Canonical precinct-name form: upper, stripped, '/' -> '-', each dash
-    segment zero-padded to 2 digits if numeric."""
-    if s is None:
-        return ""
-    if isinstance(s, float) and pd.isna(s):
-        return ""
-    s = str(s).strip().strip("'").upper().replace("/", "-")
-    if not s:
-        return ""
-    return "-".join(p.zfill(2) if p.isdigit() else p for p in s.split("-"))
-
-
-_BALLOT_SUFFIX_RE = re.compile(r"-[A-Z]{2}$")
-_SUBPRECINCT_SUFFIX_RE = re.compile(r"\s+\d+-\d+.*$")
-_TOWN_SUFFIX_RES = [
-    re.compile(r"\s+TOWNSHIPS$"),
-    re.compile(r"\s+TOWNSHIP$"),
-    re.compile(r"\s+TWPS$"),
-    re.compile(r"\s+TWP$"),
-    re.compile(r"\s+UNORGANIZED$"),
-    re.compile(r"\s+UT$"),
-    re.compile(r"\s+PLANTATION$"),
-    re.compile(r"\s+PLT$"),
-    re.compile(r"\s+GORE$"),
-]
-
-
-def _clean_variant(n: str) -> str:
-    """Produce the `_clean` alt variant key from an already-norm'd name:
-    remove internal apostrophes, replace periods with spaces (so "ST."
-    and "ST. " and "ST.GEORGE" all parse the same way), collapse runs of
-    whitespace within each dash segment, and expand a leading two-letter
-    "ST " to "SAINT " ONLY as the first word of a segment with at least
-    two words. A lone or trailing "ST" is left alone (usually STREET).
-    Returns "" if the result is identical to the input."""
-    if not n:
-        return ""
-    s = n.replace("'", "").replace(".", " ")
-    out_segs = []
-    for seg in s.split("-"):
-        parts = seg.split()
-        if len(parts) >= 2 and parts[0] == "ST":
-            parts[0] = "SAINT"
-        out_segs.append(" ".join(parts))
-    cleaned = "-".join(out_segs)
-    return cleaned if cleaned != n else ""
-
-
-def strip_ballot_suffix(s: str) -> str:
-    """Strip a trailing '-XX' where XX is two uppercase letters. Call AFTER
-    norm_pname. This folds ballot-style splits like 14-00-FG, 14-00-LP,
-    14-00-RR down to a common base 14-00."""
-    return _BALLOT_SUFFIX_RE.sub("", s)
-
-
-def name_variants(raw, source_label, enable_aggressive=False):
-    """Return a list of (normalized_variant, variant_source_label) tuples
-    for a raw precinct / town name. The first entry is the canonical base
-    key (norm + ballot-suffix strip); subsequent entries are alt forms:
-
-      * `<source>`          - canonical base (highest-priority candidate)
-      * `<source>_nosuffix` - strips common town suffixes
-                              (TOWNSHIP(S), TWP(S), UNORGANIZED, UT,
-                              PLANTATION, PLT, GORE). Low collision risk;
-                              always on.
-      * `<source>_clean`    - internal apostrophes stripped, periods
-                              normalized to spaces, leading "ST " expanded
-                              to "SAINT " ("SWAN'S ISLAND" -> "SWANS
-                              ISLAND"; "ST. GEORGE" -> "SAINT GEORGE").
-                              Low collision risk; always on.
-      * `<source>_nosubp`   - strips a trailing " N-N" sub-precinct suffix
-                              ("LEWISTON 1-1" -> "LEWISTON"). High
-                              collision risk for precinct-reporting states
-                              (collapses every EVANSTON 1-N, 2-N, ...
-                              together), so only emitted when
-                              enable_aggressive=True.
-      * `<source>_firstseg` - first dash-segment of a non-numeric compound
-                              name ("ALBION-UNITY" -> "ALBION"). Same risk
-                              class as _nosubp; gated the same way.
-
-    enable_aggressive should be set to True only for town-reporting states
-    (where the input table carries a `tname` column we'd aggregate on);
-    precinct-reporting states should get the safer default of primary +
-    _nosuffix only."""
-    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
-        return []
-    n = strip_ballot_suffix(norm_pname(raw))
-    if not n:
-        return []
-    out = [(n, source_label)]
-    seen = {n}
-
-    for rx in _TOWN_SUFFIX_RES:
-        m = rx.sub("", n).strip()
-        if m and m != n and m not in seen:
-            out.append((m, f"{source_label}_nosuffix"))
-            seen.add(m)
-            break
-
-    cleaned = _clean_variant(n)
-    if cleaned and cleaned not in seen:
-        out.append((cleaned, f"{source_label}_clean"))
-        seen.add(cleaned)
-
-    if enable_aggressive:
-        m = _SUBPRECINCT_SUFFIX_RE.sub("", n).strip()
-        if m and m != n and m not in seen:
-            out.append((m, f"{source_label}_nosubp"))
-            seen.add(m)
-
-        if "-" in n:
-            first = n.split("-")[0].strip()
-            if first and not first.isdigit() and first not in seen:
-                out.append((first, f"{source_label}_firstseg"))
-                seen.add(first)
-
-    return out
-
-
-def composite_tail_segments(name):
-    """Normalized TAIL segments of a composite name: every dash-separated
-    segment after the first, in canonical and _nosuffix / _clean forms.
-    The head segment is excluded because the primary auto-match already
-    fires on it; section 4 is about rescuing tail places that `_firstseg`
-    threw away (STOCKHOLM/MADAWASKA LAKE -> MADAWASKA LAKE, and so on)."""
-    if not name:
-        return set()
-    norm = strip_ballot_suffix(norm_pname(name))
-    if not norm:
-        return set()
-    parts = [p.strip() for p in norm.split(MATCH_KEY_SEPARATOR) if p.strip()]
-    if len(parts) < 2:
-        return set()
-    out = set()
-    for seg in parts[1:]:
-        if not seg:
-            continue
-        out.add(seg)
-        for rx in _TOWN_SUFFIX_RES:
-            m = rx.sub("", seg).strip()
-            if m and m != seg:
-                out.add(m)
-                break
-        cleaned = _clean_variant(seg)
-        if cleaned:
-            out.add(cleaned)
-    return out
-
-
-def polygon_name_variants(name):
-    """Normalized lookup variants for a polygon's own PNAME. Includes the
-    whole name (plus _nosuffix / _clean), and if the name is itself a
-    composite ("GOULDSBORO/T7 SD TWP"), each of its segments with the
-    same variants, so a composite polygon can match a composite result's
-    tail segment."""
-    if not name:
-        return set()
-    norm = strip_ballot_suffix(norm_pname(name))
-    if not norm:
-        return set()
-    out = {norm}
-    for rx in _TOWN_SUFFIX_RES:
-        m = rx.sub("", norm).strip()
-        if m and m != norm:
-            out.add(m)
-            break
-    cleaned = _clean_variant(norm)
-    if cleaned:
-        out.add(cleaned)
-    parts = [p.strip() for p in norm.split(MATCH_KEY_SEPARATOR) if p.strip()]
-    if len(parts) > 1:
-        for seg in parts:
-            out.add(seg)
-            for rx in _TOWN_SUFFIX_RES:
-                m = rx.sub("", seg).strip()
-                if m and m != seg:
-                    out.add(m)
-                    break
-            cleaned_seg = _clean_variant(seg)
-            if cleaned_seg:
-                out.add(cleaned_seg)
-    return out
-
-
-_PRIMARY_SOURCE_LABELS = {"pname", "pr", "vf_pname", "tname"}
-
-
-def _edge_strength(poly_src: str, csv_src: str) -> int:
-    """Rank an edge between a polygon candidate and a result candidate.
-    Higher wins in augmenting-path order."""
-    poly_primary = poly_src in _PRIMARY_SOURCE_LABELS
-    csv_primary = csv_src in _PRIMARY_SOURCE_LABELS
-    if poly_primary and csv_primary:
-        # Same-field match (e.g. pname<->pname) is stronger than cross-field.
-        if poly_src == csv_src or {poly_src, csv_src} == {"pname", "tname"}:
-            return 10
-        return 8
-    if poly_primary or csv_primary:
-        return 5
-    return 2  # both from alt-variants (stripped forms)
+# The stdlib-only normalizers, race helpers, classification helpers, and
+# bipartite matcher all live in matchnorm.py so the precinct-match-review
+# skill can import the same canonical logic without pulling in arcpy.
+# Only arcpy-dependent helpers (prior_result_column_filter, add_fields_safe,
+# release_dataset, read_table_as_strings, year_from_df) stay here.
 
 
 def prior_result_column_filter(prior_input, current_election):
@@ -305,67 +150,6 @@ def prior_result_column_filter(prior_input, current_election):
             suffix = fname[len(prefix_up):]
             keep.add(f"G{current_yy}{suffix}".lower())
     return keep or None
-
-
-def fips5(v) -> str:
-    """Zero-padded 5-digit county FIPS."""
-    if v is None or (isinstance(v, float) and pd.isna(v)):
-        return ""
-    s = str(v).strip()
-    if not s:
-        return ""
-    try:
-        return f"{int(float(s)):05d}"
-    except (TypeError, ValueError):
-        return s
-
-
-MATCH_KEY_SEPARATOR = "-"
-
-
-# Prior-election PR codes starting with "9999" are placeholder / unknown
-# identifiers shared across unrelated places and must not be used to key
-# a PRIOR_* field. Hard-coded list rather than a regex so grep finds it.
-_PRIOR_PLACEHOLDER_PREFIXES = ("9999",)
-
-
-def _is_prior_placeholder(raw) -> bool:
-    if raw is None:
-        return False
-    s = str(raw).strip()
-    if not s:
-        return False
-    return any(s.startswith(p) for p in _PRIOR_PLACEHOLDER_PREFIXES)
-
-
-_PAREN_RE = re.compile(r"\s*\([^)]*\)")
-
-
-def _clean_prior_pname(raw) -> str:
-    """Prepare a prior-election PNAME for base_key by stripping any
-    parenthetical annotation ("MILBRIDGE (T10 SD)") and any trailing
-    sub-precinct suffix ("MILLINOCKET 1-1" -> "MILLINOCKET"). Lets the
-    prior layer's PNAME line up with the current layer's even when the
-    prior data carried extra detail."""
-    if raw is None:
-        return ""
-    if isinstance(raw, float) and pd.isna(raw):
-        return ""
-    s = str(raw)
-    s = _PAREN_RE.sub("", s).strip()
-    s = _SUBPRECINCT_SUFFIX_RE.sub("", s).strip()
-    return s
-
-
-def base_key(fips_v, raw) -> str:
-    """Normalized-and-stripped match key used for dissolve / matching.
-    Format: '{fips5}-{normalized_name}' (e.g. '16003-NEW MEADOWS'), matching
-    legacy MATCH-field convention."""
-    f = fips5(fips_v)
-    n = strip_ballot_suffix(norm_pname(raw))
-    if not f or not n:
-        return ""
-    return f"{f}{MATCH_KEY_SEPARATOR}{n}"
 
 
 def year_from_df(df: pd.DataFrame) -> int:
@@ -460,368 +244,6 @@ def release_dataset(path, active_map=None):
             arcpy.management.ClearWorkspaceCache(workspace)
         except Exception:
             pass
-
-
-RISKY_SOURCE_SUFFIXES = ("_nosubp", "_firstseg")
-
-
-def _is_risky_source(src_label: str) -> bool:
-    return any(src_label.endswith(s) for s in RISKY_SOURCE_SUFFIXES)
-
-
-def max_bipartite_match_weighted(poly_rows, agg_df):
-    """Max-cardinality bipartite match between polygons and aggregated
-    result rows. Each side exposes a list of candidate (key, source_label)
-    tuples in `candidates`; edges exist wherever any key matches. Stronger
-    edges (both primary sources, same-field) are preferred in the
-    augmenting-path exploration.
-
-    Safety pass: before matching, drops any 'risky' stripped-variant edge
-    (_nosubp, _firstseg) when the same variant key is claimed by more than
-    one polygon. That prevents counties with many precincts sharing a
-    stripped form (Evanston 1-1 through 9-5 all collapsing to EVANSTON)
-    from silently producing arbitrary matches when the primary key misses.
-
-    Returns (poly_key, res_key, match_pairs, poly_source, res_source):
-      * poly_key    - dict {oid: assigned MATCH}
-      * res_key     - dict {agg_idx: assigned MATCH}
-      * match_pairs - dict {oid: agg_idx}
-      * poly_source - dict {oid: source label that won the match
-                      (e.g. 'pname', 'pr', 'pname_nosuffix');
-                      '' for orphans}
-      * res_source  - dict {agg_idx: source label that won the match}
-    """
-    csv_by_key = defaultdict(list)  # key -> list of (agg_idx, src_label)
-    for idx, row in agg_df.iterrows():
-        for k, src in row.get("CANDIDATES", []) or []:
-            if k:
-                csv_by_key[k].append((idx, src))
-
-    poly_risky_users = defaultdict(set)
-    for p in poly_rows:
-        for k, src in p.get("candidates", []) or []:
-            if _is_risky_source(src):
-                poly_risky_users[k].add(p["oid"])
-    dangerous_keys = {k for k, oids in poly_risky_users.items() if len(oids) > 1}
-    dropped_edges = 0
-    if dangerous_keys:
-        for p in poly_rows:
-            kept = []
-            for k, src in p.get("candidates", []) or []:
-                if k in dangerous_keys and _is_risky_source(src):
-                    dropped_edges += 1
-                    continue
-                kept.append((k, src))
-            p["candidates"] = kept
-
-    poly_adj = {}  # oid -> list of (agg_idx, strength, key, poly_src, csv_src)
-    for p in poly_rows:
-        oid = p["oid"]
-        neighbors = {}
-        for poly_k, poly_src in p.get("candidates", []) or []:
-            if not poly_k:
-                continue
-            for agg_idx, csv_src in csv_by_key.get(poly_k, []):
-                strength = _edge_strength(poly_src, csv_src)
-                prev = neighbors.get(agg_idx)
-                if prev is None or prev[0] < strength:
-                    neighbors[agg_idx] = (strength, poly_k, poly_src, csv_src)
-        poly_adj[oid] = sorted(
-            ((c, s, k, ps, cs) for c, (s, k, ps, cs) in neighbors.items()),
-            key=lambda t: -t[1],
-        )
-
-    match_p2c = {}  # oid -> (agg_idx, key_used, poly_src, csv_src)
-    match_c2p = {}
-
-    def try_augment(oid, visited):
-        for agg_idx, _s, key_used, poly_src, csv_src in poly_adj.get(oid, ()):
-            if agg_idx in visited:
-                continue
-            visited.add(agg_idx)
-            if (agg_idx not in match_c2p
-                    or try_augment(match_c2p[agg_idx], visited)):
-                match_p2c[oid] = (agg_idx, key_used, poly_src, csv_src)
-                match_c2p[agg_idx] = oid
-                return True
-        return False
-
-    poly_order = sorted(
-        poly_adj.keys(),
-        key=lambda oid: (len(poly_adj[oid]), oid),
-    )
-    for oid in poly_order:
-        if oid not in match_p2c:
-            try_augment(oid, set())
-
-    # --- Strength improvement pass ---------------------------------------
-    # The augmenting loop above maximizes cardinality, but once a polygon
-    # has claimed a result through a weak stripped-variant edge, a later
-    # polygon with a strictly stronger edge to the same result can be
-    # left orphaned: its augmenting search fails because the weakly
-    # matched polygon has no alternative result to kick over to.
-    # (Reproduced with Maine 2026's RANGELEY PLT / RANGELEY/TWPS pair.)
-    # Two operations, iterated until stable; both preserve |match_c2p|:
-    #   (1) Pair swap: (A -> X, B -> Y) -> (A -> Y, B -> X) when both
-    #       new edges exist and total strength strictly increases.
-    #   (2) Stronger-edge steal: an unmatched polygon with a stronger
-    #       edge to a currently-matched result takes that result; the
-    #       displaced polygon tries to re-augment elsewhere.
-    # Entries changed by this pass get a '+swap' suffix on their
-    # MATCH_SOURCE labels so the audit trail distinguishes them.
-    edge_info = {}  # (oid, agg_idx) -> (strength, key, poly_src, csv_src)
-    for oid, edges in poly_adj.items():
-        for (agg_idx, strength, key_used, poly_src, csv_src) in edges:
-            edge_info[(oid, agg_idx)] = (strength, key_used, poly_src, csv_src)
-    res_adj_sorted = defaultdict(list)  # agg_idx -> [(strength, oid, key, poly_src, csv_src), ...]
-    for oid, edges in poly_adj.items():
-        for (agg_idx, strength, key_used, poly_src, csv_src) in edges:
-            res_adj_sorted[agg_idx].append((strength, oid, key_used, poly_src, csv_src))
-    for lst in res_adj_sorted.values():
-        lst.sort(key=lambda t: -t[0])
-
-    def _add_swap_tag(src: str) -> str:
-        return src if (not src or src.endswith("+swap")) else f"{src}+swap"
-
-    swap_pair_count = 0
-    swap_steal_count = 0
-    for _round in range(50):
-        did = False
-        # Op 1: pair swap
-        oids_now = list(match_p2c.keys())
-        for i in range(len(oids_now)):
-            a_oid = oids_now[i]
-            if a_oid not in match_p2c:
-                continue
-            a_agg = match_p2c[a_oid][0]
-            a_s = edge_info[(a_oid, a_agg)][0]
-            for j in range(i + 1, len(oids_now)):
-                b_oid = oids_now[j]
-                if b_oid not in match_p2c:
-                    continue
-                b_agg = match_p2c[b_oid][0]
-                b_s = edge_info[(b_oid, b_agg)][0]
-                ab = edge_info.get((a_oid, b_agg))
-                ba = edge_info.get((b_oid, a_agg))
-                if ab and ba and (ab[0] + ba[0]) > (a_s + b_s):
-                    match_p2c[a_oid] = (
-                        b_agg, ab[1],
-                        _add_swap_tag(ab[2]), _add_swap_tag(ab[3]),
-                    )
-                    match_p2c[b_oid] = (
-                        a_agg, ba[1],
-                        _add_swap_tag(ba[2]), _add_swap_tag(ba[3]),
-                    )
-                    match_c2p[b_agg] = a_oid
-                    match_c2p[a_agg] = b_oid
-                    swap_pair_count += 1
-                    did = True
-                    break
-            if did:
-                break
-        if did:
-            continue
-
-        # Op 2: stronger-edge steal via unmatched polygon
-        for agg_idx in list(match_c2p.keys()):
-            curr_oid = match_c2p[agg_idx]
-            curr_s = edge_info[(curr_oid, agg_idx)][0]
-            for (cand_s, cand_oid, cand_key, cand_ps, cand_cs) in res_adj_sorted[agg_idx]:
-                if cand_s <= curr_s:
-                    break  # sorted descending
-                if cand_oid == curr_oid or cand_oid in match_p2c:
-                    continue
-                # Perform the steal
-                match_p2c[cand_oid] = (
-                    agg_idx, cand_key,
-                    _add_swap_tag(cand_ps), _add_swap_tag(cand_cs),
-                )
-                match_c2p[agg_idx] = cand_oid
-                del match_p2c[curr_oid]
-                # Try to find curr_oid a new home (don't let it steal agg_idx back)
-                try_augment(curr_oid, {agg_idx})
-                swap_steal_count += 1
-                did = True
-                break
-            if did:
-                break
-        if not did:
-            break
-
-    poly_key = {}
-    poly_source = {}
-    for p in poly_rows:
-        oid = p["oid"]
-        if oid in match_p2c:
-            poly_key[oid] = match_p2c[oid][1]
-            poly_source[oid] = match_p2c[oid][2]
-        else:
-            poly_key[oid] = p.get("fallback_key", "") or ""
-            poly_source[oid] = ""
-
-    res_key = {}
-    res_source = {}
-    for idx, row in agg_df.iterrows():
-        if idx in match_c2p:
-            info = match_p2c[match_c2p[idx]]
-            res_key[idx] = info[1]
-            res_source[idx] = info[3]
-        else:
-            res_key[idx] = row["MATCH"]
-            res_source[idx] = ""
-
-    simple_pairs = {oid: info[0] for oid, info in match_p2c.items()}
-    if dropped_edges:
-        try:
-            arcpy.AddMessage(
-                f"Safety: dropped {dropped_edges} risky stripped-variant edge(s) "
-                f"shared by multiple polygons."
-            )
-        except Exception:
-            pass
-    if swap_pair_count or swap_steal_count:
-        try:
-            arcpy.AddMessage(
-                f"Strength improvement pass: {swap_pair_count} pair-swap(s), "
-                f"{swap_steal_count} stronger-edge steal(s). "
-                f"Affected rows carry '+swap' in MATCH_SOURCE."
-            )
-        except Exception:
-            pass
-    return poly_key, res_key, simple_pairs, poly_source, res_source
-
-
-RACE_PREFIXES = {
-    "p": "PRES",
-    "s": "SEN",
-    "w": "SPSEN",
-    "h": "HOUSE",
-    "g": "GOV",
-}
-# @ (Special House) can't be in a column name directly so we skip it.
-# Users that need it can add a race code prefix without touching the rest.
-
-
-def detect_races(result_cols, election):
-    """Inspect the detected result columns and figure out which races are
-    represented. Returns a dict {race_letter: {'all': [...], 'rv': col_or_None,
-    'dv': col_or_None, 'prefix': PRES/SEN/...}}.
-
-    Each race's columns are every col matching G<yy><race><party><suffix>V,
-    so TOTAL can sum them and MARGIN can pull RV / DV for (R - D) / TOTAL."""
-    elec_up = election.upper()
-    yy_match = re.match(r"^G(\d{2})$", elec_up)
-    if not yy_match:
-        return {}
-    yy = yy_match.group(1)
-
-    races = {}
-    for col in result_cols:
-        c = col.lower()
-        # pattern: g{yy}{race_letter}{party_suffix}v where party_suffix is
-        # one or more alphanumerics ending in 'v' (RV, DV, TV, O1V, D2V, ...)
-        m = re.match(rf"^g{yy}([a-z@])_([a-z0-9]+)v$", c)
-        if not m:
-            continue
-        race_letter = m.group(1)
-        party_suffix = m.group(2) + "v"  # 'rv', 'dv', 'o1v', ...
-        race = races.setdefault(race_letter, {"all": [], "rv": None, "dv": None,
-                                              "prefix": RACE_PREFIXES.get(race_letter)})
-        race["all"].append(col)
-        if party_suffix == "rv":
-            race["rv"] = col
-        elif party_suffix == "dv":
-            race["dv"] = col
-    return races
-
-
-def race_summary_columns(races):
-    """Given the races dict from detect_races, return [(TOTAL_name, MARGIN_name,
-    all_result_cols, rv_col, dv_col), ...] for races that have a known prefix
-    AND both RV + DV columns (needed for margin). Races without a prefix or
-    without both parties contribute no computed columns."""
-    out = []
-    for letter, info in races.items():
-        prefix = info.get("prefix")
-        if not prefix or not info.get("rv") or not info.get("dv"):
-            continue
-        out.append((
-            f"{prefix}_TOTAL",
-            f"{prefix}_MARGIN",
-            info["all"],
-            info["rv"],
-            info["dv"],
-        ))
-    return out
-
-
-def classify_status(key: str, poly_count: int, res_count: int) -> str:
-    """Map (polygon-count, result-count) under a MATCH_KEY to a status label."""
-    if not key:
-        return "ORPHAN_POLYGON" if poly_count > 0 else "ORPHAN_RESULT"
-    if poly_count == 1 and res_count == 1:
-        return "MATCHED"
-    if poly_count >= 1 and res_count == 0:
-        return "ORPHAN_POLYGON"
-    if poly_count == 0 and res_count >= 1:
-        return "ORPHAN_RESULT"
-    if poly_count > 1 and res_count > 1:
-        return "CONFLICT_AMBIGUOUS"
-    if poly_count > 1:
-        return "CONFLICT_DUP_POLY"
-    if res_count > 1:
-        return "CONFLICT_DUP_RESULT"
-    return "MATCHED"
-
-
-def classify_with_merge(key, poly_count, res_count,
-                        poly_dissolve, res_aggregate):
-    """Extension of classify_status that honors EDIT_ACTION flags on
-    shared keys: a CONFLICT_DUP_POLY key promotes to MATCHED_MERGED when
-    any polygon on it carries EDIT_ACTION='DISSOLVE' (intent to merge
-    polygons); a CONFLICT_DUP_RESULT key promotes when any result on it
-    carries EDIT_ACTION='AGGREGATE' (intent to sum results); and a
-    CONFLICT_AMBIGUOUS key promotes only when both are flagged. Every
-    polygon and every result on a promoted key gets MATCHED_MERGED."""
-    base = classify_status(key, poly_count, res_count)
-    if base == "CONFLICT_DUP_POLY" and poly_dissolve and res_count >= 1:
-        return "MATCHED_MERGED"
-    if base == "CONFLICT_DUP_RESULT" and res_aggregate and poly_count >= 1:
-        return "MATCHED_MERGED"
-    if base == "CONFLICT_AMBIGUOUS" and poly_dissolve and res_aggregate:
-        return "MATCHED_MERGED"
-    return base
-
-
-def is_clean_status(status: str) -> bool:
-    """A status that should NOT trip COUNTY_HAS_ISSUES."""
-    return status in ("MATCHED", "MATCHED_MERGED")
-
-
-def race_margin_from_cols(result_cols):
-    """Reconstruct the {MARGIN_col: (TOTAL_col, RV_col, DV_col)} map for
-    use at deliverable-build time: when we sum vote columns across
-    aggregated result rows we must recompute race margins from the
-    summed RV / DV / TOTAL because margins can't themselves be summed.
-    Detects the election year from the result column prefixes."""
-    yy = None
-    for col in result_cols:
-        m = re.match(r"^g(\d{2})[a-z@]_", col.lower())
-        if m:
-            yy = m.group(1)
-            break
-    if not yy:
-        return {}
-    races = detect_races(result_cols, f"G{yy}")
-    out = {}
-    for info in races.values():
-        prefix = info.get("prefix")
-        if not prefix or not info.get("rv") or not info.get("dv"):
-            continue
-        out[f"{prefix}_MARGIN"] = (
-            f"{prefix}_TOTAL", info["rv"].upper(), info["dv"].upper()
-        )
-    return out
 
 
 # ---------- Toolbox ----------
@@ -1356,7 +778,7 @@ class MatchPrecincts:
         _t = time.perf_counter()
         (poly_key, res_key, match_pairs,
          poly_source, res_source) = max_bipartite_match_weighted(
-            poly_rows, agg
+            poly_rows, list(agg.iterrows()), log=arcpy.AddMessage,
         )
         arcpy.AddMessage(f"  [bipartite match] {time.perf_counter() - _t:.1f}s")
 

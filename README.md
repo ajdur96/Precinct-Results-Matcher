@@ -50,21 +50,27 @@ so result totals reconcile to the input table exactly.
 ## Install
 
 Put the repo contents in any folder on the machine that runs ArcGIS Pro, then
-add the toolbox in Pro.
+add the toolbox in Pro. The toolbox is **two files that must live side by
+side**: `PrecinctMatching.pyt` (the arcpy toolbox) and `matchnorm.py` (the
+stdlib-only normalizers + bipartite matcher the `precinct-match-review`
+Claude skill also imports). The `.pyt` refuses to load if `matchnorm.py`
+is missing from its folder.
 
 - With git:
   ```
   git clone https://github.com/ajdur96/Precinct-Results-Matcher.git
   ```
 - Without git (e.g. a VD with no git installed): download the files from
-  GitHub (Code → Download ZIP, or copy and paste `PrecinctMatching.pyt`
-  from another machine) into a folder on the VD.
+  GitHub (Code → Download ZIP, or copy and paste **both**
+  `PrecinctMatching.pyt` **and** `matchnorm.py` from another machine) into
+  a folder on the VD.
 
 In ArcGIS Pro: open the Catalog pane, right-click **Toolboxes**,
 **Add Toolbox**, and pick `PrecinctMatching.pyt`.
 
-To update on a machine without git, replace the `PrecinctMatching.pyt` file
-with the newer copy.
+To update on a machine without git, replace **both** files with the newer
+copies. Updating only one risks an import error or a silent version skew
+between the toolbox and the review skill.
 
 ## Use
 

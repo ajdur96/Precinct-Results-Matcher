@@ -963,6 +963,77 @@ class MatchPrecincts:
                 "SUGGEST_REASON)."
             )
 
+        # --- Reverse suggestion pass for ORPHAN_RESULT rows ---
+        # Mirror image of the polygon-side composite host pass above:
+        # for each orphan result, build its own name variants (including
+        # composite tail segments) and look for a polygon in the same
+        # county whose polygon_name_variants include any of them. A hit
+        # on a MATCHED polygon means the orphan result should probably
+        # AGGREGATE into that polygon's MATCH; a hit on an ORPHAN polygon
+        # is a direct-pair candidate. MATCHED polygons preferred when
+        # both are available on the same key. Written to the work_tbl
+        # so the match report, review export, and attribute table all
+        # carry the hint.
+        poly_variants_by_fips = defaultdict(dict)  # fips -> {variant: info}
+        for p in poly_rows:
+            oid = p["oid"]
+            fips = p.get("fips5", "")
+            pname = p.get("pname_raw", "")
+            if not fips or not pname:
+                continue
+            is_matched = is_clean_status(poly_status.get(oid, ""))
+            match_key = poly_key.get(oid, "")
+            for v in polygon_name_variants(pname):
+                existing = poly_variants_by_fips[fips].get(v)
+                if existing is None or (is_matched and not existing[3]):
+                    poly_variants_by_fips[fips][v] = (
+                        oid, match_key, pname, is_matched
+                    )
+
+        res_suggestions = {}  # agg_idx -> (suggest_key, suggest_reason)
+        if "PNAME" in agg.columns:
+            for idx in agg.index:
+                if res_status.get(idx) != "ORPHAN_RESULT":
+                    continue
+                row_fips = fips5(agg.at[idx, "FIPS"])
+                row_pname = str(agg.at[idx, "PNAME"] or "")
+                if not row_fips or not row_pname:
+                    continue
+                poly_map = poly_variants_by_fips.get(row_fips, {})
+                if not poly_map:
+                    continue
+                lookups = {v for v, _src in name_variants(
+                    row_pname, "pname", enable_aggressive=True
+                )}
+                lookups |= composite_tail_segments(row_pname)
+                hits = {}  # match_key -> (pname, is_matched)
+                for v in lookups:
+                    info = poly_map.get(v)
+                    if info:
+                        oid, mk, pname, is_matched = info
+                        token = mk or f"OID:{oid}"
+                        hits.setdefault(token, (pname, is_matched))
+                if not hits:
+                    continue
+                ordered = sorted(
+                    hits.items(), key=lambda kv: (not kv[1][1], kv[0])
+                )
+                chosen_key, (chosen_pname, chosen_matched) = ordered[0]
+                reason = (
+                    f"{chosen_pname} "
+                    f"({'host polygon' if chosen_matched else 'orphan polygon'})"
+                )
+                if len(ordered) > 1:
+                    reason += f" (+{len(ordered) - 1} other)"
+                res_suggestions[idx] = (chosen_key, reason[:100])
+        if res_suggestions:
+            arcpy.AddMessage(
+                f"Reverse host suggestions: {len(res_suggestions)} orphan "
+                "result(s) match a polygon in the same county (see "
+                "RESULT_SUGGEST_KEY, RESULT_SUGGEST_REASON on the "
+                "working results table)."
+            )
+
         # --- Create working results table ---
         arcpy.AddMessage(f"Creating working results table: {work_tbl_name}")
         _t = time.perf_counter()
@@ -985,6 +1056,8 @@ class MatchPrecincts:
             ["SPLIT_COUNT", "SHORT"],
             ["EDIT_ACTION", "TEXT", None, 30],
             ["MERGE_COUNT", "SHORT"],
+            ["RESULT_SUGGEST_KEY", "TEXT", None, MATCH_KEY_LEN],
+            ["RESULT_SUGGEST_REASON", "TEXT", None, 100],
         ]
         result_field_specs = [[c.upper(), "LONG"] for c in result_cols]
         # Summary fields: TOTAL as LONG (big counts), MARGIN as DOUBLE (%).
@@ -1014,13 +1087,15 @@ class MatchPrecincts:
         ins_fields = (
             ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
              "MATCH", "MATCH_STATUS", "MATCH_SOURCE",
-             "COUNTY_HAS_ISSUES", "SPLIT_COUNT"]
+             "COUNTY_HAS_ISSUES", "SPLIT_COUNT",
+             "RESULT_SUGGEST_KEY", "RESULT_SUGGEST_REASON"]
             + [c.upper() for c in result_cols]
             + [name for total, margin, *_ in race_summaries for name in (total, margin)]
         )
         with arcpy.da.InsertCursor(work_tbl, ins_fields) as cur:
             for idx, row in agg.iterrows():
                 row_fips = row["FIPS"]
+                rs_key, rs_reason = res_suggestions.get(idx, ("", ""))
                 vals = [
                     (row.get("STA") or state),
                     row_fips,
@@ -1032,6 +1107,8 @@ class MatchPrecincts:
                     res_source.get(idx, ""),
                     1 if row_fips in bad_county_fips else 0,
                     int(row.get("SPLIT_COUNT") or 1),
+                    rs_key,
+                    rs_reason,
                 ]
                 for c in result_cols:
                     v = row.get(c)
@@ -1120,6 +1197,14 @@ class MatchPrecincts:
             migrate_tbl.append(["EDIT_ACTION", "TEXT", None, 30])
         if "MERGE_COUNT" not in tbl_fields_now:
             migrate_tbl.append(["MERGE_COUNT", "SHORT"])
+        if "RESULT_SUGGEST_KEY" not in tbl_fields_now:
+            migrate_tbl.append(
+                ["RESULT_SUGGEST_KEY", "TEXT", None, MATCH_KEY_LEN]
+            )
+        if "RESULT_SUGGEST_REASON" not in tbl_fields_now:
+            migrate_tbl.append(
+                ["RESULT_SUGGEST_REASON", "TEXT", None, 100]
+            )
         if migrate_tbl:
             add_fields_safe(work_tbl, migrate_tbl)
 
@@ -1864,13 +1949,24 @@ class MatchPrecincts:
             except Exception:
                 pass
 
+    # Columns dropped from the review exports regardless of what the
+    # working artifacts carry. Vote / race summary columns are filtered
+    # separately below.
+    _REVIEW_DROP_FIELDS = frozenset({
+        "Shape_Length", "Shape_Area",
+        "SD", "LD",  # legislative districts; blank or stale on review
+        "HINT_POLY_OIDS",  # internal cross-ref; too wide for a CSV cell
+    })
+
     def _write_review_exports(self, work_fc, work_tbl, result_cols):
         """Write stripped CSVs next to the match report for the
         precinct-match-review skill: {STATE}_{YR}_ReviewResults.csv and
-        {STATE}_{YR}_ReviewPolygons.csv. Every row (not filtered to
-        COUNTY_HAS_ISSUES=1) with identity + diagnostic fields, no vote
-        columns and no race TOTAL/MARGIN. OBJECTID is included on the
-        polygon export so the skill can point at specific features."""
+        {STATE}_{YR}_ReviewPolygons.csv. Rows are filtered to
+        COUNTY_HAS_ISSUES=1 (the only ones the skill reviews -- clean
+        counties are padding). Vote columns, race TOTAL/MARGIN, geometry
+        metrics, and a few schema-noise fields are dropped. OBJECTID is
+        included on the polygon export as a stable row id but is sourced
+        once from OID@ (not duplicated from the attribute list)."""
         state = getattr(self, "_state", None)
         year = getattr(self, "_year", None)
         gdb_folder = getattr(self, "_gdb_folder", None)
@@ -1880,47 +1976,76 @@ class MatchPrecincts:
             )
             return
 
-        # Field filters: skip result (vote) columns and race summary cols.
+        # Field filters: skip result (vote) columns, race summary cols,
+        # and anything in _REVIEW_DROP_FIELDS.
         result_set = {c.upper() for c in result_cols}
         race_rx = re.compile(
             r"^(PRES|SEN|HOUSE|GOV|SPSEN|SPHOUSE)_(TOTAL|MARGIN)$"
         )
+        drop_up = {d.upper() for d in self._REVIEW_DROP_FIELDS}
 
-        def _is_vote_or_race(fname):
+        def _keep(fname):
             up = fname.upper()
-            return up in result_set or race_rx.fullmatch(up) is not None
+            if up in result_set or race_rx.fullmatch(up):
+                return False
+            return up not in drop_up
+
+        where = "COUNTY_HAS_ISSUES = 1"
 
         # ---- ReviewResults.csv ----
         results_path = gdb_folder / f"{state}_{year}_ReviewResults.csv"
+        tbl_has_filter = "COUNTY_HAS_ISSUES" in {
+            f.name for f in arcpy.ListFields(work_tbl)
+        }
         tbl_fields = [
             f.name for f in arcpy.ListFields(work_tbl)
-            if f.type not in ("Geometry", "Blob", "Raster")
-            and not _is_vote_or_race(f.name)
+            if f.type not in ("Geometry", "Blob", "Raster") and _keep(f.name)
         ]
-        with arcpy.da.SearchCursor(work_tbl, tbl_fields) as cur, \
-                open(results_path, "w", newline="", encoding="utf-8") as fh:
+        tbl_where = where if tbl_has_filter else None
+        with arcpy.da.SearchCursor(
+            work_tbl, tbl_fields, where_clause=tbl_where
+        ) as cur, open(
+            results_path, "w", newline="", encoding="utf-8"
+        ) as fh:
             w = _csv.writer(fh)
             w.writerow(tbl_fields)
+            n = 0
             for row in cur:
                 w.writerow(["" if v is None else v for v in row])
-        arcpy.AddMessage(f"Wrote review results CSV: {results_path}")
+                n += 1
+        arcpy.AddMessage(
+            f"Wrote review results CSV ({n} row(s)): {results_path}"
+        )
 
         # ---- ReviewPolygons.csv ----
         polys_path = gdb_folder / f"{state}_{year}_ReviewPolygons.csv"
+        fc_has_filter = "COUNTY_HAS_ISSUES" in {
+            f.name for f in arcpy.ListFields(work_fc)
+        }
+        # Pull OBJECTID from OID@ only; filter out any attribute-side
+        # OBJECTID that ListFields returns so the header isn't doubled.
         fc_fields = [
             f.name for f in arcpy.ListFields(work_fc)
-            if f.type not in ("Geometry", "Blob", "Raster")
+            if f.type not in ("Geometry", "Blob", "Raster", "OID")
+            and _keep(f.name)
         ]
-        # Prepend OBJECTID (OID@) so the skill has a stable row id.
         read_fields = ["OID@"] + fc_fields
         header = ["OBJECTID"] + fc_fields
-        with arcpy.da.SearchCursor(work_fc, read_fields) as cur, \
-                open(polys_path, "w", newline="", encoding="utf-8") as fh:
+        fc_where = where if fc_has_filter else None
+        with arcpy.da.SearchCursor(
+            work_fc, read_fields, where_clause=fc_where
+        ) as cur, open(
+            polys_path, "w", newline="", encoding="utf-8"
+        ) as fh:
             w = _csv.writer(fh)
             w.writerow(header)
+            n = 0
             for row in cur:
                 w.writerow(["" if v is None else v for v in row])
-        arcpy.AddMessage(f"Wrote review polygons CSV: {polys_path}")
+                n += 1
+        arcpy.AddMessage(
+            f"Wrote review polygons CSV ({n} row(s)): {polys_path}"
+        )
 
     def _append_nogeo_orphan_rows(self, joined_fc, work_tbl, join_cols):
         """Insert one null-geometry row per ORPHAN_RESULT record on the

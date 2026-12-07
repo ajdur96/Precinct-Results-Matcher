@@ -1455,11 +1455,34 @@ class MatchPrecincts:
     def _build_joined_and_report(self, work_fc, work_tbl, joined_fc,
                                  report_path, result_cols):
         arcpy.AddMessage(f"Building joined feature class: {joined_fc}")
+
+        # Build the deliverable in `memory\...` first, run every AddField,
+        # DeleteField, SearchCursor, and UpdateCursor pass against that
+        # local copy, then CopyFeatures ONCE to the R:\ target at the end.
+        # Each of those operations against a network-mounted file GDB costs
+        # 10-30x what the same call against `memory\` does, so folding the
+        # intermediate schema churn into local RAM is the single biggest
+        # remaining win on the [deliverable + report] phase.
+        final_fc = joined_fc
+        in_mem_fc = "memory\\_pm_deliverable"
+        for stale in (final_fc, in_mem_fc):
+            if arcpy.Exists(stale):
+                try:
+                    arcpy.management.Delete(stale)
+                except Exception:
+                    pass
+
         _t_copy = time.perf_counter()
-        if arcpy.Exists(joined_fc):
-            arcpy.management.Delete(joined_fc)
-        arcpy.management.CopyFeatures(work_fc, joined_fc)
-        arcpy.AddMessage(f"    [copy to deliverable] {time.perf_counter() - _t_copy:.1f}s")
+        arcpy.management.CopyFeatures(work_fc, in_mem_fc)
+        arcpy.AddMessage(
+            f"    [copy work_fc -> in_memory] "
+            f"{time.perf_counter() - _t_copy:.1f}s"
+        )
+
+        # Rebind so every subsequent call in this method targets the
+        # in-memory copy; the final CopyFeatures to R:\ happens right
+        # after the nogeo orphan-row append below.
+        joined_fc = in_mem_fc
 
         result_fields_upper = [c.upper() for c in result_cols]
 
@@ -1706,6 +1729,21 @@ class MatchPrecincts:
         # Append null-geometry rows for ORPHAN_RESULT records so the
         # deliverable's result-column sums reconcile to the input table.
         self._append_nogeo_orphan_rows(joined_fc, work_tbl, join_cols)
+
+        # One-shot write to R:\ now that the in-memory deliverable is done.
+        # Shapefile export + review exports run after this, so they read
+        # the finished FC from R:\ directly.
+        _t_r = time.perf_counter()
+        arcpy.management.CopyFeatures(in_mem_fc, final_fc)
+        arcpy.AddMessage(
+            f"    [copy in_memory -> deliverable (R:\\)] "
+            f"{time.perf_counter() - _t_r:.1f}s"
+        )
+        try:
+            arcpy.management.Delete(in_mem_fc)
+        except Exception:
+            pass
+        joined_fc = final_fc
 
         arcpy.AddMessage(f"Writing match report: {report_path}")
         _t_report = time.perf_counter()

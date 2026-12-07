@@ -40,11 +40,29 @@ from __future__ import annotations
 import csv as _csv
 import os
 import re
+import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 import arcpy
 import pandas as pd
+
+
+@contextmanager
+def phase_timer(label):
+    """Print `label: X.Xs` to the tool messages window when the block
+    exits. Cheap -- a single time.perf_counter() delta -- so it can wrap
+    every major step without adding real cost."""
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        dt = time.perf_counter() - t0
+        try:
+            arcpy.AddMessage(f"  [{label}] {dt:.1f}s")
+        except Exception:
+            pass
 
 
 EXPECTED_CSV_COLUMNS = ["sta", "yr", "fips", "cname", "pname", "vf_pname"]
@@ -1206,6 +1224,7 @@ class MatchPrecincts:
 
         # --- Dissolve on (FIPS, BASE_PNAME, BASE_PR) ---
         arcpy.AddMessage("Dissolving stacked / ballot-style polygons...")
+        _t = time.perf_counter()
         release_dataset(work_fc, active_map)
         if arcpy.Exists(work_fc):
             arcpy.management.Delete(work_fc)
@@ -1226,6 +1245,7 @@ class MatchPrecincts:
             multi_part="MULTI_PART",
         )
         arcpy.management.Delete(pre_dissolve)
+        arcpy.AddMessage(f"  [dissolve] {time.perf_counter() - _t:.1f}s")
 
         # Rename FIRST_<field> back to <field>
         work_fields = {f.name for f in arcpy.ListFields(work_fc)}
@@ -1322,10 +1342,12 @@ class MatchPrecincts:
                     "pname_raw": str(d.get("PNAME", "") or ""),
                 })
 
+        _t = time.perf_counter()
         (poly_key, res_key, match_pairs,
          poly_source, res_source) = max_bipartite_match_weighted(
             poly_rows, agg
         )
+        arcpy.AddMessage(f"  [bipartite match] {time.perf_counter() - _t:.1f}s")
 
         # Cross-field conflict detection: a match where the polygon's
         # candidate came from PR but the CSV candidate came from PNAME
@@ -1510,6 +1532,7 @@ class MatchPrecincts:
 
         # --- Create working results table ---
         arcpy.AddMessage(f"Creating working results table: {work_tbl_name}")
+        _t = time.perf_counter()
         release_dataset(work_tbl, active_map)
         if arcpy.Exists(work_tbl):
             arcpy.management.Delete(work_tbl)
@@ -1603,20 +1626,25 @@ class MatchPrecincts:
             for row in cur:
                 f5 = fips5(row[0])
                 cur.updateRow([row[0], 1 if f5 in bad_county_fips else 0])
+        arcpy.AddMessage(f"  [working artifacts] {time.perf_counter() - _t:.1f}s")
 
         # --- Prior-election hints (optional) ---
         if prior_input:
+            _t = time.perf_counter()
             try:
                 self._apply_prior_hints(work_fc, work_tbl, prior_input)
             except Exception as e:
                 arcpy.AddWarning(
                     f"Prior-election hinting failed: {e}. Continuing without hints."
                 )
+            arcpy.AddMessage(f"  [prior hints] {time.perf_counter() - _t:.1f}s")
 
         # --- Build deliverable + report ---
+        _t = time.perf_counter()
         self._build_joined_and_report(
             work_fc, work_tbl, joined_fc, report_path, result_cols
         )
+        arcpy.AddMessage(f"  [deliverable + report] {time.perf_counter() - _t:.1f}s")
 
         # --- Wire up map ---
         self._wire_up_map(active_map, work_fc, work_tbl, report_path)
@@ -1781,14 +1809,23 @@ class MatchPrecincts:
             )
 
         # Spatial join current -> prior with LARGEST_OVERLAP.
-        # Write the intermediate FC into the default GDB -- scratchGDB can be
-        # read-only or unreachable on locked-down VDs. Also reproject the join
-        # features into the target CRS when they differ, otherwise SpatialJoin
-        # raises ERROR 000224 ("Cannot insert features").
+        # Prefer the in_memory workspace for the intermediate FCs -- it skips
+        # the GDB schema roundtrip and typically halves this step. Fall back
+        # to the default GDB if in_memory refuses (locked-down Pro builds).
+        # Also reproject the join features into the target CRS when they
+        # differ, otherwise SpatialJoin raises ERROR 000224.
         default_gdb_for_sj = os.path.dirname(work_fc)
-        sj_fc = os.path.join(default_gdb_for_sj, "_prior_sj")
-        if arcpy.Exists(sj_fc):
-            arcpy.management.Delete(sj_fc)
+        use_in_memory = True
+        try:
+            sj_fc = "in_memory\\_prior_sj"
+            if arcpy.Exists(sj_fc):
+                arcpy.management.Delete(sj_fc)
+        except Exception:
+            use_in_memory = False
+        if not use_in_memory:
+            sj_fc = os.path.join(default_gdb_for_sj, "_prior_sj")
+            if arcpy.Exists(sj_fc):
+                arcpy.management.Delete(sj_fc)
 
         target_sr = arcpy.Describe(work_fc).spatialReference
         join_sr = arcpy.Describe(prior_input).spatialReference
@@ -1797,7 +1834,8 @@ class MatchPrecincts:
         if (target_sr and join_sr
                 and target_sr.factoryCode != join_sr.factoryCode
                 and target_sr.factoryCode and join_sr.factoryCode):
-            reprojected = os.path.join(default_gdb_for_sj, "_prior_sj_proj")
+            reprojected = ("in_memory\\_prior_sj_proj" if use_in_memory
+                           else os.path.join(default_gdb_for_sj, "_prior_sj_proj"))
             if arcpy.Exists(reprojected):
                 arcpy.management.Delete(reprojected)
             try:
@@ -1818,6 +1856,7 @@ class MatchPrecincts:
                 )
                 join_features_for_sj = prior_input
 
+        _t_sj = time.perf_counter()
         arcpy.analysis.SpatialJoin(
             target_features=work_fc,
             join_features=join_features_for_sj,
@@ -1825,6 +1864,9 @@ class MatchPrecincts:
             join_operation="JOIN_ONE_TO_ONE",
             join_type="KEEP_ALL",
             match_option="LARGEST_OVERLAP",
+        )
+        arcpy.AddMessage(
+            f"    [SpatialJoin LARGEST_OVERLAP] {time.perf_counter() - _t_sj:.1f}s"
         )
 
         if reprojected is not None:
@@ -1980,9 +2022,11 @@ class MatchPrecincts:
     def _build_joined_and_report(self, work_fc, work_tbl, joined_fc,
                                  report_path, result_cols):
         arcpy.AddMessage(f"Building joined feature class: {joined_fc}")
+        _t_copy = time.perf_counter()
         if arcpy.Exists(joined_fc):
             arcpy.management.Delete(joined_fc)
         arcpy.management.CopyFeatures(work_fc, joined_fc)
+        arcpy.AddMessage(f"    [copy to deliverable] {time.perf_counter() - _t_copy:.1f}s")
 
         result_fields_upper = [c.upper() for c in result_cols]
 
@@ -2142,27 +2186,68 @@ class MatchPrecincts:
                 )
 
         # MATCHED and MATCHED_MERGED both contribute to the deliverable's
-        # joined columns.
-        matched_view = "_matched_results_view"
-        if arcpy.Exists(matched_view):
-            arcpy.management.Delete(matched_view)
-        arcpy.management.MakeTableView(
-            work_tbl, matched_view,
-            "MATCH_STATUS IN ('MATCHED', 'MATCHED_MERGED')",
+        # joined columns. Instead of arcpy.management.JoinField (which does
+        # an O(n*m) lookup and is one of Pro's slowest operations -- 2-5 min
+        # on this workload), build a dict in memory and update via cursor.
+        _t_join = time.perf_counter()
+        tbl_field_info = {f.name: f for f in arcpy.ListFields(work_tbl)}
+        joined_existing = {f.name.upper() for f in arcpy.ListFields(joined_fc)}
+        type_map = {
+            "SmallInteger": "SHORT",
+            "Integer": "LONG",
+            "Single": "FLOAT",
+            "Double": "DOUBLE",
+            "String": "TEXT",
+            "Date": "DATE",
+        }
+        to_add = []
+        for col in join_cols:
+            if col.upper() in joined_existing:
+                continue
+            tf = tbl_field_info.get(col)
+            if tf is None:
+                continue
+            at = type_map.get(tf.type)
+            if not at:
+                continue
+            if at == "TEXT":
+                to_add.append([col, "TEXT", None, tf.length or 50])
+            else:
+                to_add.append([col, at])
+        if to_add:
+            add_fields_safe(joined_fc, to_add)
+
+        # Read matched/merged result rows into a dict keyed by MATCH.
+        matched_values = {}  # match_key -> {col: value}
+        tbl_read_fields = ["MATCH", "MATCH_STATUS"] + join_cols
+        with arcpy.da.SearchCursor(work_tbl, tbl_read_fields) as cur:
+            for row in cur:
+                mk = row[0]
+                status = row[1]
+                if status not in ("MATCHED", "MATCHED_MERGED") or not mk:
+                    continue
+                # If a key already has an entry (duplicate MATCHED_MERGED
+                # rows), keep the first -- the agg_summed_values pass
+                # overrides vote cols below anyway.
+                matched_values.setdefault(
+                    mk, dict(zip(join_cols, row[2:]))
+                )
+
+        # Write via UpdateCursor in one pass.
+        upd_fields = ["MATCH"] + join_cols
+        with arcpy.da.UpdateCursor(joined_fc, upd_fields) as cur:
+            for row in cur:
+                vals = matched_values.get(row[0])
+                if not vals:
+                    continue
+                new_row = list(row)
+                for i, col in enumerate(join_cols, start=1):
+                    new_row[i] = vals.get(col, row[i])
+                cur.updateRow(new_row)
+        arcpy.AddMessage(
+            f"    [join results] {time.perf_counter() - _t_join:.1f}s "
+            f"({len(matched_values)} key(s))"
         )
-        try:
-            arcpy.management.JoinField(
-                in_data=joined_fc,
-                in_field="MATCH",
-                join_table=matched_view,
-                join_field="MATCH",
-                fields=join_cols,
-            )
-        finally:
-            try:
-                arcpy.management.Delete(matched_view)
-            except Exception:
-                pass
 
         # Post-join: overwrite aggregated-group rows with the pre-summed
         # values so the deliverable carries the merged totals, not whichever
@@ -2192,7 +2277,9 @@ class MatchPrecincts:
         self._append_nogeo_orphan_rows(joined_fc, work_tbl, join_cols)
 
         arcpy.AddMessage(f"Writing match report: {report_path}")
+        _t_report = time.perf_counter()
         self._write_report(work_fc, work_tbl, report_path, result_cols)
+        arcpy.AddMessage(f"    [match report] {time.perf_counter() - _t_report:.1f}s")
 
         if getattr(self, "_export_shp", False):
             self._export_shapefile(joined_fc)

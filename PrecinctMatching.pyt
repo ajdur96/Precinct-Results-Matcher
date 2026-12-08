@@ -1978,8 +1978,10 @@ class MatchPrecincts:
         precinct-match-review skill: {STATE}_{YR}_ReviewResults.csv and
         {STATE}_{YR}_ReviewPolygons.csv. Rows are filtered to
         COUNTY_HAS_ISSUES=1 (the only ones the skill reviews -- clean
-        counties are padding). Vote columns, race TOTAL/MARGIN, geometry
-        metrics, and a few schema-noise fields are dropped. OBJECTID is
+        counties are padding). Per-race raw vote columns, geometry
+        metrics, and a few schema-noise fields are dropped. Race summary
+        TOTAL/MARGIN columns are kept so the skill can tell a 0-vote
+        orphan from a vote-bearing one without a second file. OBJECTID is
         included on the polygon export as a stable row id but is sourced
         once from OID@ (not duplicated from the attribute list)."""
         state = getattr(self, "_state", None)
@@ -1991,17 +1993,16 @@ class MatchPrecincts:
             )
             return
 
-        # Field filters: skip result (vote) columns, race summary cols,
-        # and anything in _REVIEW_DROP_FIELDS.
+        # Field filters: skip per-race raw vote columns and anything in
+        # _REVIEW_DROP_FIELDS. Race summary TOTAL/MARGIN columns are
+        # retained so the skill can distinguish 0-vote orphans from
+        # vote-bearing ones without reading WorkingResults.csv.
         result_set = {c.upper() for c in result_cols}
-        race_rx = re.compile(
-            r"^(PRES|SEN|HOUSE|GOV|SPSEN|SPHOUSE)_(TOTAL|MARGIN)$"
-        )
         drop_up = {d.upper() for d in self._REVIEW_DROP_FIELDS}
 
         def _keep(fname):
             up = fname.upper()
-            if up in result_set or race_rx.fullmatch(up):
+            if up in result_set:
                 return False
             return up not in drop_up
 

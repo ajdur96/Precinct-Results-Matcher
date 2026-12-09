@@ -424,6 +424,73 @@ class MatchPrecincts:
         for c in result_cols:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
 
+        # --- Backfill empty FIPS by polygon-name lookup (AK and any other
+        # state whose results come in organized by legislative district
+        # rather than by county). When >50% of result rows have an empty
+        # fips, build a normalized-name -> FIPS index from the raw polygon
+        # shapefile and look up each row's variants. Precinct names are
+        # effectively unique within a state, so a state-wide name index
+        # resolves the correct borough/county FIPS without ambiguity.
+        # Rows that still have no FIPS after this pass (AB/EV/QU/FEDERAL
+        # district aggregates) fall through to the existing FIPS filter
+        # and are dropped from the deliverable.
+        fips_filled = df["fips"].apply(fips5).ne("").sum()
+        if fips_filled < len(df) * 0.5:
+            arcpy.AddMessage(
+                f"Input results carry no FIPS on {len(df) - fips_filled} of "
+                f"{len(df)} rows -- backfilling from polygon names."
+            )
+            name_to_fips = {}
+            shp_fields_now = {f.name for f in arcpy.ListFields(features_input)}
+            lookup_fields = ["FIPS", "PNAME"]
+            if "PR" in shp_fields_now:
+                lookup_fields.append("PR")
+            with arcpy.da.SearchCursor(features_input, lookup_fields) as cur:
+                for row in cur:
+                    p_fips = fips5(row[0])
+                    p_pname = row[1]
+                    p_pr = row[2] if len(row) > 2 else None
+                    if not p_fips:
+                        continue
+                    for variant_str, _src in name_variants(
+                            p_pname, "pname", enable_aggressive=True):
+                        name_to_fips.setdefault(variant_str, p_fips)
+                    # PR is a precinct code (e.g. "37-700") -- index it
+                    # too so secondary pct==PR matches can resolve FIPS
+                    # when a name has drifted but the code held.
+                    if p_pr:
+                        for variant_str, _src in name_variants(
+                                p_pr, "pr", enable_aggressive=True):
+                            name_to_fips.setdefault(variant_str, p_fips)
+
+            def _backfill_row(row):
+                current = fips5(row.get("fips"))
+                if current:
+                    return current
+                for variant_str, _src in name_variants(
+                        row.get("pname"), "pname", enable_aggressive=True):
+                    hit = name_to_fips.get(variant_str)
+                    if hit:
+                        return hit
+                # Secondary: try the result's pct code against polygon PR.
+                pct = row.get("pct") if "pct" in df.columns else None
+                if pct:
+                    for variant_str, _src in name_variants(
+                            pct, "pr", enable_aggressive=True):
+                        hit = name_to_fips.get(variant_str)
+                        if hit:
+                            return hit
+                return ""
+
+            df["fips"] = df.apply(_backfill_row, axis=1)
+            backfilled_now = df["fips"].apply(fips5).ne("").sum()
+            arcpy.AddMessage(
+                f"  Backfilled FIPS on {backfilled_now - fips_filled} row(s); "
+                f"{len(df) - backfilled_now} row(s) remain FIPS-less and will "
+                "drop from the deliverable (typically district-level "
+                "absentee/early-voting/question aggregates)."
+            )
+
         # --- Resolve output paths ---
         gdb_folder = Path(fr"R:\PrecinctDev{year}\Results")
         gdb_folder.mkdir(parents=True, exist_ok=True)

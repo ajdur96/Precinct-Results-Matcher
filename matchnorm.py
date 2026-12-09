@@ -65,12 +65,35 @@ def fips5(v) -> str:
 
 # ---------- name normalization ----------
 
+# Alaska and a few other states prefix result PNAMEs with the precinct
+# code: "01-600 KETCHIKAN NO. 1". Strip it before normalization so the
+# result name lines up with the polygon's bare PNAME ("Ketchikan No. 1
+# Precinct"). Matches two-or-three digit district + three-or-four digit
+# precinct + whitespace; a real precinct name never starts with that
+# pattern because legitimate numeric segments appear WITHIN the name
+# ("LEWISTON 1-1"), not as a leading dash-group.
+_RESULT_CODE_PREFIX_RE = re.compile(r"^\d{2,3}-\d{3,4}\s+")
+
+# Trailing "(part)" annotation that appears on polygons split across
+# multiple boroughs (AK: Angoon Precinct (part) lives in both Hoonah-
+# Angoon and Prince of Wales-Hyder as two separate polygon rows). The
+# annotation is cartography metadata, not part of the precinct name.
+_POLYGON_ANNOTATION_RE = re.compile(r"\s*\(\s*PART\s*\)\s*$", re.IGNORECASE)
+
+
 def norm_pname(s) -> str:
     """Canonical precinct-name form: upper, stripped, '/' -> '-', each
-    dash segment zero-padded to 2 digits if numeric."""
+    dash segment zero-padded to 2 digits if numeric. A leading
+    DD(D)-NNN(N) precinct-code prefix (AK result convention) is
+    stripped first, and a trailing "(part)" cartography annotation is
+    removed; a real precinct name carries neither, so the strips are
+    safe for all states."""
     if _is_blank(s):
         return ""
-    s = str(s).strip().strip("'").upper().replace("/", "-")
+    s = str(s).strip().strip("'")
+    s = _RESULT_CODE_PREFIX_RE.sub("", s).strip()
+    s = _POLYGON_ANNOTATION_RE.sub("", s).strip()
+    s = s.upper().replace("/", "-")
     if not s:
         return ""
     return "-".join(p.zfill(2) if p.isdigit() else p for p in s.split("-"))
@@ -88,6 +111,9 @@ _TOWN_SUFFIX_RES = [
     re.compile(r"\s+PLANTATION$"),
     re.compile(r"\s+PLT$"),
     re.compile(r"\s+GORE$"),
+    # AK: polygons carry a " PRECINCT" suffix that result names don't
+    # (results already stripped the code prefix we handle above).
+    re.compile(r"\s+PRECINCT$"),
 ]
 
 

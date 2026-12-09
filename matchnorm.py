@@ -65,14 +65,20 @@ def fips5(v) -> str:
 
 # ---------- name normalization ----------
 
-# Alaska and a few other states prefix result PNAMEs with the precinct
-# code: "01-600 KETCHIKAN NO. 1". Strip it before normalization so the
-# result name lines up with the polygon's bare PNAME ("Ketchikan No. 1
-# Precinct"). Matches two-or-three digit district + three-or-four digit
-# precinct + whitespace; a real precinct name never starts with that
-# pattern because legitimate numeric segments appear WITHIN the name
-# ("LEWISTON 1-1"), not as a leading dash-group.
-_RESULT_CODE_PREFIX_RE = re.compile(r"^\d{2,3}-\d{3,4}\s+")
+# Several states prefix result PNAMEs with the precinct code:
+#   AK: "01-600 KETCHIKAN NO. 1"  (district-dash-precinct)
+#   AZ Apache:   "02 ALPINE"       (precinct number alone)
+#   AZ Coconino: "01 - FLAGSTAFF 1" (number, space, dash, space, name)
+# Strip the prefix before normalization so the result name lines up
+# with the polygon's bare PNAME ("Ketchikan No. 1 Precinct", "Alpine",
+# "Flagstaff 1"). The three alternatives (dash-digit, space-dash, bare
+# digits) are tried in order; a real precinct name never starts with
+# any of them because legitimate numeric segments appear WITHIN the
+# name ("LEWISTON 1-1", "100TH STREET"), not as a leading group
+# followed by a word boundary.
+_RESULT_CODE_PREFIX_RE = re.compile(
+    r"^(?:\d{1,4}-\d{1,4}|\d{1,4}\s*-|\d{1,4})\s+"
+)
 
 # Trailing "(part)" annotation that appears on polygons split across
 # multiple boroughs (AK: Angoon Precinct (part) lives in both Hoonah-
@@ -97,6 +103,28 @@ def norm_pname(s) -> str:
     if not s:
         return ""
     return "-".join(p.zfill(2) if p.isdigit() else p for p in s.split("-"))
+
+
+def extract_result_code_prefix(s):
+    """Return the precinct-code prefix a result PNAME carries, as a
+    raw PR-style string, or "" when the name has no such prefix.
+    Examples: "01-600 KETCHIKAN NO. 1" -> "01-600"; "02 ALPINE" ->
+    "02"; "01 - FLAGSTAFF 1" -> "01"; "LEWISTON 1-1" -> "".
+
+    Used by the toolbox to emit a PR candidate from result rows whose
+    polygons distinguish within-county precincts by PR alone (AZ
+    Coconino: 16 polygons all named "FLAGSTAFF", distinguished only
+    by PR = 1..16, paired with result PNAMEs "01 - FLAGSTAFF 1" ..
+    "16 - FLAGSTAFF 16")."""
+    if _is_blank(s):
+        return ""
+    raw = str(s).strip().strip("'")
+    m = _RESULT_CODE_PREFIX_RE.match(raw)
+    if not m:
+        return ""
+    prefix = m.group(0).rstrip()
+    # Trim a lone trailing hyphen the "NN -" alternative leaves behind.
+    return prefix.rstrip("-").strip()
 
 
 _BALLOT_SUFFIX_RE = re.compile(r"-[A-Z]{2}$")

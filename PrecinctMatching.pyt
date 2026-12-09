@@ -65,6 +65,7 @@ try:
         classify_with_merge,
         composite_tail_segments,
         detect_races,
+        extract_result_code_prefix,
         fips5,
         is_clean_status,
         max_bipartite_match_weighted,
@@ -607,6 +608,13 @@ class MatchPrecincts:
             if has_tname:
                 add_variants(row.get("TNAME", ""), "tname")
                 add_variants(row.get("PNAME", ""), "pname_alt")
+            # Emit the stripped result-code prefix as a PR variant. Pairs
+            # result PNAMEs like "01 - FLAGSTAFF 1" with polygons that
+            # share a bare PNAME ("FLAGSTAFF") across the county and
+            # distinguish precincts only by PR (AZ Coconino pattern).
+            code_prefix = extract_result_code_prefix(row.get("PNAME", ""))
+            if code_prefix:
+                add_variants(code_prefix, "pr")
             return cands
 
         agg["CANDIDATES"] = agg.apply(_row_candidates, axis=1)

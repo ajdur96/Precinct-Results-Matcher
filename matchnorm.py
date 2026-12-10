@@ -80,11 +80,13 @@ _RESULT_CODE_PREFIX_RE = re.compile(
     r"^(?:\d{1,4}-\d{1,4}|\d{1,4}\s*-|\d{1,4})\s+"
 )
 
-# Trailing "(part)" annotation that appears on polygons split across
-# multiple boroughs (AK: Angoon Precinct (part) lives in both Hoonah-
-# Angoon and Prince of Wales-Hyder as two separate polygon rows). The
-# annotation is cartography metadata, not part of the precinct name.
-_POLYGON_ANNOTATION_RE = re.compile(r"\s*\(\s*PART\s*\)\s*$", re.IGNORECASE)
+# Trailing parenthetical annotations that aren't part of the precinct
+# name: "(part)" (AK polygons split across multiple boroughs) and
+# "(NNN)" (AZ Gila polygons that bake the PR into the PNAME, e.g.
+# "GLOBE #1 (100)"). Never legitimately part of a precinct identity.
+_POLYGON_ANNOTATION_RE = re.compile(
+    r"\s*\(\s*(?:PART|\d+)\s*\)\s*$", re.IGNORECASE
+)
 
 
 def norm_pname(s) -> str:
@@ -172,6 +174,22 @@ def _clean_variant(n: str) -> str:
     return cleaned if cleaned != n else ""
 
 
+# Collapse "NO. N", "NO N", and "#N" ordinal suffixes to just " N" so
+# "GLOBE #1" matches "GLOBE NO. 1" (AZ Gila's polygon file uses "#",
+# the result file uses "NO. "). Applied as a variant, not in
+# norm_pname, so the base identity form is preserved.
+_NO_HASH_NUM_RE = re.compile(r"\s+(?:NO\.?|#)\s*(\d+)")
+
+
+def _shortnum_variant(n: str) -> str:
+    """Return a variant with "NO. N" / "NO N" / "#N" ordinals reduced
+    to just " N". "" when the result equals the input."""
+    if not n:
+        return ""
+    v = _NO_HASH_NUM_RE.sub(r" \1", n)
+    return v if v != n else ""
+
+
 def name_variants(raw, source_label, enable_aggressive=False):
     """Return a list of (normalized_variant, variant_source_label)
     tuples for a raw precinct / town name. See PrecinctMatching.pyt
@@ -195,6 +213,16 @@ def name_variants(raw, source_label, enable_aggressive=False):
     if cleaned and cleaned not in seen:
         out.append((cleaned, f"{source_label}_clean"))
         seen.add(cleaned)
+
+    # Collapse "NO. N" / "NO N" / "#N" ordinal suffixes to " N". Apply
+    # to both the base and the _clean forms since one side's "NO. 1"
+    # (periods intact) and the other's "#1" both need to normalize to
+    # the same shortnum key for a match to land.
+    for src in (n, cleaned) if cleaned else (n,):
+        short = _shortnum_variant(src)
+        if short and short not in seen:
+            out.append((short, f"{source_label}_shortnum"))
+            seen.add(short)
 
     if enable_aggressive:
         m = _SUBPRECINCT_SUFFIX_RE.sub("", n).strip()

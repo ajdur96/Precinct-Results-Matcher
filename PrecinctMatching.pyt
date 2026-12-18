@@ -60,6 +60,7 @@ try:
         MATCH_KEY_SEPARATOR,
         RACE_PREFIXES,
         RISKY_SOURCE_SUFFIXES,
+        bare_name,
         base_key,
         classify_status,
         classify_with_merge,
@@ -68,10 +69,14 @@ try:
         extract_result_code_prefix,
         fips5,
         is_clean_status,
+        is_generic_name,
         max_bipartite_match_weighted,
         name_variants,
+        names_related,
         norm_pname,
         polygon_name_variants,
+        precinct_number,
+        pr_number,
         race_margin_from_cols,
         race_summary_columns,
         strip_ballot_suffix,
@@ -615,6 +620,15 @@ class MatchPrecincts:
             code_prefix = extract_result_code_prefix(row.get("PNAME", ""))
             if code_prefix:
                 add_variants(code_prefix, "pr")
+                # Canonical integer form so a polygon PR="040" matches
+                # a result code "40" (AZ Pinal: "040 APACHE JUNCTION
+                # SUPERSTITI" vs polygon PR 40). See TOOLBOX_NUMBER_GUARD.
+                cpn = pr_number(code_prefix)
+                if cpn is not None and fips:
+                    k_pn = f"{fips}{MATCH_KEY_SEPARATOR}#PR#{cpn}"
+                    if k_pn not in seen:
+                        cands.append((k_pn, "pr"))
+                        seen.add(k_pn)
             return cands
 
         agg["CANDIDATES"] = agg.apply(_row_candidates, axis=1)
@@ -855,6 +869,16 @@ class MatchPrecincts:
                         cands.append((k, v_src))
                         seen.add(k)
 
+                # Canonical integer PR variant so polygon PR="040" and
+                # result code "40" collide. Mirrors the result side in
+                # _row_candidates. TOOLBOX_NUMBER_GUARD.md.
+                pn = pr_number(d.get("PR"))
+                if pn is not None and f5:
+                    k_pn = f"{f5}{MATCH_KEY_SEPARATOR}#PR#{pn}"
+                    if k_pn not in seen:
+                        cands.append((k_pn, "pr"))
+                        seen.add(k_pn)
+
                 poly_rows.append({
                     "oid": d["OID@"],
                     "candidates": cands,
@@ -960,10 +984,16 @@ class MatchPrecincts:
             res_status[idx] = s
 
         # Add MATCH_SOURCE column alongside MATCH / MATCH_STATUS on the FC.
+        # NUM_PAIR / NUM_WHY carry the partner key + grading codes written
+        # by the CONFLICT_NUMBER_ONLY grading pass (TOOLBOX_NUMBER_GUARD).
         work_fields = {f.name for f in arcpy.ListFields(work_fc)}
         extras = []
         if "MATCH_SOURCE" not in work_fields:
             extras.append(["MATCH_SOURCE", "TEXT", None, 30])
+        if "NUM_PAIR" not in work_fields:
+            extras.append(["NUM_PAIR", "TEXT", None, MATCH_KEY_LEN])
+        if "NUM_WHY" not in work_fields:
+            extras.append(["NUM_WHY", "TEXT", None, 60])
         add_fields_safe(work_fc, extras)
 
         # --- Section 4: composite host suggestions (advisory) ---
@@ -1148,6 +1178,11 @@ class MatchPrecincts:
             ["MERGE_COUNT", "SHORT"],
             ["RESULT_SUGGEST_KEY", "TEXT", None, MATCH_KEY_LEN],
             ["RESULT_SUGGEST_REASON", "TEXT", None, 100],
+            # Grading-pass fields (TOOLBOX_NUMBER_GUARD): NUM_PAIR is the
+            # partner side's base key on a CONFLICT_NUMBER_ONLY row, and
+            # NUM_WHY is a comma-joined list of grading codes.
+            ["NUM_PAIR", "TEXT", None, MATCH_KEY_LEN],
+            ["NUM_WHY", "TEXT", None, 60],
         ]
         result_field_specs = [[c.upper(), "LONG"] for c in result_cols]
         # Summary fields: TOTAL as LONG (big counts), MARGIN as DOUBLE (%).
@@ -1178,7 +1213,8 @@ class MatchPrecincts:
             ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
              "MATCH", "MATCH_STATUS", "MATCH_SOURCE",
              "COUNTY_HAS_ISSUES", "SPLIT_COUNT",
-             "RESULT_SUGGEST_KEY", "RESULT_SUGGEST_REASON"]
+             "RESULT_SUGGEST_KEY", "RESULT_SUGGEST_REASON",
+             "NUM_PAIR", "NUM_WHY"]
             + [c.upper() for c in result_cols]
             + [name for total, margin, *_ in race_summaries for name in (total, margin)]
         )
@@ -1199,6 +1235,8 @@ class MatchPrecincts:
                     int(row.get("SPLIT_COUNT") or 1),
                     rs_key,
                     rs_reason,
+                    "",  # NUM_PAIR -- filled by _grade_number_only_matches
+                    "",  # NUM_WHY
                 ]
                 for c in result_cols:
                     v = row.get(c)
@@ -1239,6 +1277,31 @@ class MatchPrecincts:
                 )
             arcpy.AddMessage(f"  [prior hints] {time.perf_counter() - _t:.1f}s")
 
+        # --- CONFLICT_NUMBER_ONLY grading pass ---
+        # Catches silent-wrong matches where the bipartite output paired
+        # a result row to a polygon on the PR number alone (both
+        # variants are "pr" / "pr_*") but the names are unrelated, the
+        # polygon's PRIOR_PNAME shows the number changed hands, or the
+        # county's result numbers run past the polygon layer's highest
+        # PR. Demotes qualifying pairs to CONFLICT_NUMBER_ONLY and
+        # records partner key + codes in NUM_PAIR / NUM_WHY on each
+        # side. See TOOLBOX_NUMBER_GUARD.md.
+        _t = time.perf_counter()
+        try:
+            self._grade_number_only_matches(
+                work_fc, work_tbl, agg, match_pairs,
+                poly_by_oid, poly_source, res_source,
+                bad_county_fips,
+            )
+        except Exception as e:
+            arcpy.AddWarning(
+                f"Number-only grading pass failed: {e}. "
+                "Continuing with the un-graded status assignment."
+            )
+        arcpy.AddMessage(
+            f"  [number-only grading] {time.perf_counter() - _t:.1f}s"
+        )
+
         # --- Build deliverable + report ---
         _t = time.perf_counter()
         self._build_joined_and_report(
@@ -1254,6 +1317,323 @@ class MatchPrecincts:
             "counties containing non-MATCHED rows by default). Edit MATCH "
             "on either side to "
             "resolve problems, then re-run with 'Refresh from edits' checked."
+        )
+
+    # ---------- CONFLICT_NUMBER_ONLY grading ----------
+
+    # Max comma-joined NUM_WHY string length. Four codes are supported
+    # today (UNRELATED_NAMES, PRIOR_CHANGED_HANDS, COUNTY_STALE) and the
+    # TEXT 60 field holds the longest combination.
+    _NUM_WHY_MAX = 60
+
+    def _grade_number_only_matches(
+        self, work_fc, work_tbl, agg, match_pairs,
+        poly_by_oid, poly_source, res_source, bad_county_fips,
+    ):
+        """Grade PR-only pairs produced by the bipartite matcher. A pair
+        is "number-only" when BOTH sides' match source is pr / pr_*.
+        Three codes are considered:
+          UNRELATED_NAMES      -- the polygon's bare name is not generic
+                                  for its county AND names_related is
+                                  False on the pair.
+          PRIOR_CHANGED_HANDS  -- the polygon's PRIOR_PNAME (prior
+                                  election) carried the same precinct
+                                  number as this polygon's current PR,
+                                  but the result row's name is not
+                                  related to the prior name -- so the
+                                  number changed hands.
+          COUNTY_STALE         -- the county's result precinct numbers
+                                  run past the polygon layer's highest
+                                  PR, OR 3+ pairs in the county are
+                                  UNRELATED_NAMES and make up at least
+                                  15% of its number-only pairs.
+        A pair with any code is demoted: MATCH is overwritten with each
+        side's OWN base key, MATCH_STATUS becomes CONFLICT_NUMBER_ONLY,
+        NUM_PAIR carries the partner side's base key, and NUM_WHY lists
+        the codes (comma-joined). COUNTY_HAS_ISSUES is rebuilt."""
+        _MKL = MATCH_KEY_LEN
+        # --- Read PR + PRIOR_PNAME + PRIOR_PR per polygon OID ---
+        fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        has_prior_pname = "PRIOR_PNAME" in fc_fields
+        has_prior_pr = "PRIOR_PR" in fc_fields
+        read_fields = ["OID@", "FIPS", "PNAME", "PR"]
+        if has_prior_pname:
+            read_fields.append("PRIOR_PNAME")
+        if has_prior_pr:
+            read_fields.append("PRIOR_PR")
+
+        poly_data = {}  # oid -> dict(fips5, pname_raw, pr_raw,
+                        #              prior_pname, prior_pr)
+        with arcpy.da.SearchCursor(work_fc, read_fields) as cur:
+            for row in cur:
+                d = dict(zip(read_fields, row))
+                poly_data[d["OID@"]] = {
+                    "fips5": fips5(d.get("FIPS")),
+                    "pname_raw": str(d.get("PNAME") or ""),
+                    "pr_raw": str(d.get("PR") or ""),
+                    "prior_pname": str(d.get("PRIOR_PNAME") or "")
+                                   if has_prior_pname else "",
+                    "prior_pr": str(d.get("PRIOR_PR") or "")
+                                if has_prior_pr else "",
+                }
+
+        # --- Per-county stats across ALL polygons / ALL result rows ---
+        # (not just number-only pairs -- we need the whole county to
+        # judge staleness.)
+        county_poly_bare = defaultdict(Counter)
+        county_poly_prs = defaultdict(list)
+        county_poly_max_pr = {}
+        for oid, pd_ in poly_data.items():
+            f5 = pd_["fips5"]
+            if not f5:
+                continue
+            bn = bare_name(pd_["pname_raw"])
+            if bn:
+                county_poly_bare[f5][bn] += 1
+            pv = pr_number(pd_["pr_raw"])
+            if pv is not None:
+                county_poly_prs[f5].append(pv)
+                if pv > county_poly_max_pr.get(f5, -1):
+                    county_poly_max_pr[f5] = pv
+
+        county_res_nums = defaultdict(list)
+        county_res_max_num = {}
+        for idx in agg.index:
+            f5 = fips5(agg.at[idx, "FIPS"])
+            if not f5:
+                continue
+            for raw in (agg.at[idx, "PNAME"] if "PNAME" in agg.columns else "",
+                        agg.at[idx, "VF_PNAME"] if "VF_PNAME" in agg.columns else ""):
+                n = precinct_number(raw)
+                if n is not None:
+                    county_res_nums[f5].append(n)
+                    if n > county_res_max_num.get(f5, -1):
+                        county_res_max_num[f5] = n
+
+        # --- Pass 1: identify number-only pairs and compute non-staleness codes ---
+        def _is_pr_src(src):
+            return src == "pr" or (isinstance(src, str) and src.startswith("pr_"))
+
+        num_only = {}  # oid -> dict(agg_idx, codes, fips5, poly_name, res_name)
+        for oid, agg_idx in match_pairs.items():
+            poly_src = poly_source.get(oid, "")
+            csv_src = res_source.get(agg_idx, "")
+            if not (_is_pr_src(poly_src) and _is_pr_src(csv_src)):
+                continue
+            pd_ = poly_data.get(oid)
+            if pd_ is None:
+                continue
+            f5 = pd_["fips5"]
+            res_pname = str(agg.at[agg_idx, "PNAME"]) if "PNAME" in agg.columns else ""
+            res_vf = str(agg.at[agg_idx, "VF_PNAME"]) if "VF_PNAME" in agg.columns else ""
+            codes = []
+
+            # UNRELATED_NAMES
+            a_names = [pd_["pname_raw"]]
+            b_names = [n for n in (res_pname, res_vf) if n]
+            generic = is_generic_name(pd_["pname_raw"], county_poly_bare[f5])
+            if not generic and not names_related(a_names, b_names):
+                codes.append("UNRELATED_NAMES")
+
+            # PRIOR_CHANGED_HANDS -- needs prior data on this polygon.
+            # Fires when the polygon's prior-election name matches the
+            # RESULT row (so the result still thinks the PR number
+            # belongs to the old precinct) but doesn't match this
+            # polygon's CURRENT name (the polygon has been relabeled,
+            # so the number changed hands).
+            prior_pn = pd_["prior_pname"]
+            prior_pr = pd_["prior_pr"]
+            if prior_pn and not any(
+                prior_pr.startswith(p) for p in _PRIOR_PLACEHOLDER_PREFIXES
+            ):
+                this_pr = pr_number(pd_["pr_raw"])
+                prior_num_in_name = precinct_number(prior_pn)
+                prior_pr_num = pr_number(prior_pr)
+                number_match = (
+                    this_pr is not None
+                    and (prior_num_in_name == this_pr
+                         or prior_pr_num == this_pr)
+                )
+                if (
+                    number_match
+                    and names_related([prior_pn], b_names)
+                    and not names_related([prior_pn], a_names)
+                ):
+                    codes.append("PRIOR_CHANGED_HANDS")
+
+            num_only[oid] = {
+                "agg_idx": agg_idx,
+                "codes": codes,
+                "fips5": f5,
+                "poly_pname": pd_["pname_raw"],
+                "poly_pr": pd_["pr_raw"],
+                "res_pname": res_pname,
+            }
+
+        if not num_only:
+            arcpy.AddMessage(
+                "Number-only grading: no PR-only pairs produced by the "
+                "matcher; nothing to grade."
+            )
+            return
+
+        # --- Pass 2: county staleness ---
+        stale_counties = set()
+        # Rule A: max result number clearly exceeds max polygon PR with
+        # at least three result numbers in the "exceed" zone.
+        for f5, max_res in county_res_max_num.items():
+            max_pr = county_poly_max_pr.get(f5, -1)
+            if max_pr < 0:
+                continue
+            if max_res > max_pr:
+                over = sum(1 for n in county_res_nums[f5] if n > max_pr)
+                if over >= 3:
+                    stale_counties.add(f5)
+                    arcpy.AddMessage(
+                        f"  COUNTY_STALE {f5}: {over} result precinct "
+                        f"number(s) up to {max_res} exceed max polygon "
+                        f"PR {max_pr}."
+                    )
+        # Rule B: 3+ UNRELATED pairs AND at least 15% of number-only
+        # pairs in the county.
+        county_no_pairs = defaultdict(list)
+        for info in num_only.values():
+            county_no_pairs[info["fips5"]].append(info)
+        for f5, pairs in county_no_pairs.items():
+            if f5 in stale_counties:
+                continue
+            unrelated = sum(1 for p in pairs if "UNRELATED_NAMES" in p["codes"])
+            if unrelated >= 3 and unrelated >= 0.15 * len(pairs):
+                stale_counties.add(f5)
+                arcpy.AddMessage(
+                    f"  COUNTY_STALE {f5}: {unrelated}/{len(pairs)} "
+                    "number-only pair(s) have UNRELATED_NAMES."
+                )
+        for info in num_only.values():
+            if info["fips5"] in stale_counties and "COUNTY_STALE" not in info["codes"]:
+                info["codes"].append("COUNTY_STALE")
+
+        # --- Build demotion plan ---
+        demotions = {}  # oid -> dict(agg_idx, poly_own_key,
+                        #              res_own_key, codes_str,
+                        #              partner_poly_key, partner_res_key)
+        for oid, info in num_only.items():
+            codes = info["codes"]
+            if not codes:
+                continue
+            pd_ = poly_data[oid]
+            poly_own = base_key(pd_["fips5"], pd_["pname_raw"]) or ""
+            if not poly_own:
+                # Fall back to PR-based key so the row still carries
+                # something non-empty for the skill to find.
+                poly_own = base_key(pd_["fips5"], pd_["pr_raw"]) or ""
+            res_pname = info["res_pname"]
+            res_own = base_key(info["fips5"], res_pname) or ""
+            codes_str = ",".join(codes)[: self._NUM_WHY_MAX]
+            demotions[oid] = {
+                "agg_idx": info["agg_idx"],
+                "poly_own_key": poly_own[:_MKL],
+                "res_own_key": res_own[:_MKL],
+                "codes_str": codes_str,
+            }
+
+        if not demotions:
+            arcpy.AddMessage(
+                f"Number-only grading: {len(num_only)} PR-only pair(s) "
+                "evaluated, none demoted (all look legitimate)."
+            )
+            return
+
+        demoted_aggs = {d["agg_idx"] for d in demotions.values()}
+
+        # --- Apply demotions to work_fc ---
+        with arcpy.da.UpdateCursor(
+            work_fc,
+            ["OID@", "MATCH", "MATCH_STATUS", "NUM_PAIR", "NUM_WHY"],
+        ) as cur:
+            for row in cur:
+                oid = row[0]
+                if oid not in demotions:
+                    continue
+                dem = demotions[oid]
+                cur.updateRow([
+                    oid,
+                    dem["poly_own_key"],
+                    "CONFLICT_NUMBER_ONLY",
+                    dem["res_own_key"][:_MKL],
+                    dem["codes_str"],
+                ])
+
+        # --- Apply demotions to work_tbl ---
+        # Match by (FIPS, PNAME) since work_tbl has no agg_idx column.
+        # Build a lookup from the agg DataFrame.
+        agg_lookup = {}  # (fips5, pname_up) -> agg_idx
+        for idx in agg.index:
+            f5 = fips5(agg.at[idx, "FIPS"])
+            pn = str(agg.at[idx, "PNAME"] or "")
+            agg_lookup[(f5, pn)] = idx
+        # Reverse: agg_idx -> demotion info (from demotions, keyed by
+        # oid; also need partner poly_own_key per agg_idx).
+        dem_by_agg = {}
+        for oid, dem in demotions.items():
+            dem_by_agg[dem["agg_idx"]] = {
+                "res_own_key": dem["res_own_key"],
+                "poly_own_key": dem["poly_own_key"],
+                "codes_str": dem["codes_str"],
+            }
+
+        with arcpy.da.UpdateCursor(
+            work_tbl,
+            ["FIPS", "PNAME", "MATCH", "MATCH_STATUS", "NUM_PAIR", "NUM_WHY"],
+        ) as cur:
+            for row in cur:
+                f5 = fips5(row[0])
+                pn = str(row[1] or "")
+                idx = agg_lookup.get((f5, pn))
+                if idx is None or idx not in dem_by_agg:
+                    continue
+                dem = dem_by_agg[idx]
+                cur.updateRow([
+                    row[0],
+                    row[1],
+                    dem["res_own_key"],
+                    "CONFLICT_NUMBER_ONLY",
+                    dem["poly_own_key"][:_MKL],
+                    dem["codes_str"],
+                ])
+
+        # --- Rebuild COUNTY_HAS_ISSUES ---
+        # CONFLICT_NUMBER_ONLY isn't clean, so every demoted-pair county
+        # now trips the flag.
+        for oid in demotions:
+            f5 = poly_data[oid]["fips5"]
+            if f5:
+                bad_county_fips.add(f5)
+        bad_county_fips.discard("")
+        with arcpy.da.UpdateCursor(
+            work_fc, ["FIPS", "COUNTY_HAS_ISSUES"]
+        ) as cur:
+            for row in cur:
+                f5 = fips5(row[0])
+                cur.updateRow([row[0], 1 if f5 in bad_county_fips else 0])
+        with arcpy.da.UpdateCursor(
+            work_tbl, ["FIPS", "COUNTY_HAS_ISSUES"]
+        ) as cur:
+            for row in cur:
+                f5 = fips5(row[0])
+                cur.updateRow([row[0], 1 if f5 in bad_county_fips else 0])
+
+        # --- Summary ---
+        by_code = Counter()
+        for dem in demotions.values():
+            for c in dem["codes_str"].split(","):
+                if c:
+                    by_code[c] += 1
+        parts = ", ".join(f"{c}: {n}" for c, n in sorted(by_code.items()))
+        arcpy.AddMessage(
+            f"Number-only grading: evaluated {len(num_only)} PR-only "
+            f"pair(s); demoted {len(demotions)} to "
+            f"CONFLICT_NUMBER_ONLY ({parts})."
         )
 
     # ---------- Refresh mode ----------
@@ -1272,13 +1652,18 @@ class MatchPrecincts:
 
         # Migrate: add EDIT_ACTION + MERGE_COUNT if missing (pre-v7 working
         # artifacts). Section 1 of TOOLBOX_CHANGES.md added them to first-
-        # run; a refresh of an older run needs them now.
+        # run; a refresh of an older run needs them now. NUM_PAIR / NUM_WHY
+        # added by TOOLBOX_NUMBER_GUARD.md.
         fc_fields_now = {f.name for f in arcpy.ListFields(work_fc)}
         migrate_fc = []
         if "EDIT_ACTION" not in fc_fields_now:
             migrate_fc.append(["EDIT_ACTION", "TEXT", None, 30])
         if "MERGE_COUNT" not in fc_fields_now:
             migrate_fc.append(["MERGE_COUNT", "SHORT"])
+        if "NUM_PAIR" not in fc_fields_now:
+            migrate_fc.append(["NUM_PAIR", "TEXT", None, MATCH_KEY_LEN])
+        if "NUM_WHY" not in fc_fields_now:
+            migrate_fc.append(["NUM_WHY", "TEXT", None, 60])
         if migrate_fc:
             add_fields_safe(work_fc, migrate_fc)
         tbl_fields_now = {f.name for f in arcpy.ListFields(work_tbl)}
@@ -1295,6 +1680,10 @@ class MatchPrecincts:
             migrate_tbl.append(
                 ["RESULT_SUGGEST_REASON", "TEXT", None, 100]
             )
+        if "NUM_PAIR" not in tbl_fields_now:
+            migrate_tbl.append(["NUM_PAIR", "TEXT", None, MATCH_KEY_LEN])
+        if "NUM_WHY" not in tbl_fields_now:
+            migrate_tbl.append(["NUM_WHY", "TEXT", None, 60])
         if migrate_tbl:
             add_fields_safe(work_tbl, migrate_tbl)
 
@@ -1322,28 +1711,71 @@ class MatchPrecincts:
                 k in res_aggregate_keys,
             )
 
-        # First pass: recompute status from current MATCH + EDIT_ACTION
+        # First pass: recompute status from current MATCH + EDIT_ACTION.
+        # NUM_PAIR + NUM_WHY act as a sticky CONFLICT_NUMBER_ONLY marker:
+        # when either is non-blank AND the user has NOT written an
+        # EDIT_ACTION (which would resolve the conflict in one direction
+        # or the other), keep the status at CONFLICT_NUMBER_ONLY so the
+        # grading pass's finding survives a refresh cycle. See
+        # TOOLBOX_NUMBER_GUARD.md.
+        fc_has_num = {"NUM_PAIR", "NUM_WHY"} <= {
+            f.name for f in arcpy.ListFields(work_fc)
+        }
+        tbl_has_num = {"NUM_PAIR", "NUM_WHY"} <= {
+            f.name for f in arcpy.ListFields(work_tbl)
+        }
+
         poly_status_by_oid = {}
-        with arcpy.da.UpdateCursor(
-                work_fc, ["OID@", "FIPS", "MATCH", "MATCH_STATUS"]) as cur:
+        fc_read_fields = ["OID@", "FIPS", "MATCH", "MATCH_STATUS",
+                          "EDIT_ACTION"]
+        if fc_has_num:
+            fc_read_fields += ["NUM_PAIR", "NUM_WHY"]
+        with arcpy.da.UpdateCursor(work_fc, fc_read_fields) as cur:
             for row in cur:
-                k = row[2] or ""
+                oid, fips_v, k, _old_status, edit_action = row[:5]
+                k = k or ""
+                num_pair = row[5] if fc_has_num else ""
+                num_why = row[6] if fc_has_num else ""
                 pc = poly_counts.get(k, 0)
                 rc = res_counts.get(k, 0)
                 s = _classify(k, pc, rc) if pc > 0 else "ORPHAN_POLYGON"
-                poly_status_by_oid[row[0]] = (fips5(row[1]), s)
-                cur.updateRow([row[0], row[1], row[2], s])
+                if (
+                    fc_has_num
+                    and (num_pair or num_why)
+                    and not (edit_action or "").strip()
+                ):
+                    s = "CONFLICT_NUMBER_ONLY"
+                poly_status_by_oid[oid] = (fips5(fips_v), s)
+                new_row = [oid, fips_v, k, s, edit_action]
+                if fc_has_num:
+                    new_row += [num_pair, num_why]
+                cur.updateRow(new_row)
 
         res_status_rows = []
-        with arcpy.da.UpdateCursor(
-                work_tbl, ["OID@", "FIPS", "MATCH", "MATCH_STATUS"]) as cur:
+        tbl_read_fields = ["OID@", "FIPS", "MATCH", "MATCH_STATUS",
+                           "EDIT_ACTION"]
+        if tbl_has_num:
+            tbl_read_fields += ["NUM_PAIR", "NUM_WHY"]
+        with arcpy.da.UpdateCursor(work_tbl, tbl_read_fields) as cur:
             for row in cur:
-                k = row[2] or ""
+                oid, fips_v, k, _old_status, edit_action = row[:5]
+                k = k or ""
+                num_pair = row[5] if tbl_has_num else ""
+                num_why = row[6] if tbl_has_num else ""
                 pc = poly_counts.get(k, 0)
                 rc = res_counts.get(k, 0)
                 s = _classify(k, pc, rc) if rc > 0 else "ORPHAN_RESULT"
-                res_status_rows.append((row[0], fips5(row[1]), s))
-                cur.updateRow([row[0], row[1], row[2], s])
+                if (
+                    tbl_has_num
+                    and (num_pair or num_why)
+                    and not (edit_action or "").strip()
+                ):
+                    s = "CONFLICT_NUMBER_ONLY"
+                res_status_rows.append((oid, fips5(fips_v), s))
+                new_row = [oid, fips_v, k, s, edit_action]
+                if tbl_has_num:
+                    new_row += [num_pair, num_why]
+                cur.updateRow(new_row)
 
         merged_total = sum(1 for _, (_, s) in poly_status_by_oid.items()
                            if s == "MATCHED_MERGED")
@@ -2206,6 +2638,7 @@ class MatchPrecincts:
         has_prior_fips_diff = "PRIOR_FIPS_DIFFERS" in existing_fc_fields
         has_mismatch = "PNAME_PR_MISMATCH" in existing_fc_fields
         has_source = "MATCH_SOURCE" in existing_fc_fields
+        has_num_guard = {"NUM_PAIR", "NUM_WHY"} <= existing_fc_fields
         poly_fields = ["OID@", "FIPS", "CNAME"]
         for f in ("PNAME", "PR", "MATCH", "MATCH_STATUS"):
             if f in existing_fc_fields or f in ("MATCH", "MATCH_STATUS"):
@@ -2220,6 +2653,8 @@ class MatchPrecincts:
             poly_fields.append("PNAME_PR_MISMATCH")
         if has_source:
             poly_fields.append("MATCH_SOURCE")
+        if has_num_guard:
+            poly_fields += ["NUM_PAIR", "NUM_WHY"]
 
         poly_by_key = defaultdict(list)
         all_polys = []
@@ -2232,11 +2667,14 @@ class MatchPrecincts:
 
         existing_tbl_fields = {f.name for f in arcpy.ListFields(work_tbl)}
         has_tbl_hint = "HINT_POLY_OIDS" in existing_tbl_fields
+        has_tbl_num_guard = {"NUM_PAIR", "NUM_WHY"} <= existing_tbl_fields
         res_fields = ["STA", "FIPS", "CNAME", "PNAME", "VF_PNAME",
                       "MATCH", "MATCH_STATUS", "SPLIT_COUNT"] + \
                      result_fields_upper
         if has_tbl_hint:
             res_fields.append("HINT_POLY_OIDS")
+        if has_tbl_num_guard:
+            res_fields += ["NUM_PAIR", "NUM_WHY"]
         res_rows = []
         with arcpy.da.SearchCursor(work_tbl, res_fields) as cur:
             for row in cur:
@@ -2260,6 +2698,8 @@ class MatchPrecincts:
             base_cols += ["POLY_PNAME_PR_MISMATCH"]
         if has_tbl_hint:
             base_cols += ["HINT_POLY_OIDS"]
+        if has_num_guard or has_tbl_num_guard:
+            base_cols += ["NUM_PAIR", "NUM_WHY", "POLY_NUM_PAIR", "POLY_NUM_WHY"]
         report_cols = base_cols + result_fields_upper
 
         def _poly_cell(polys, field, sep=" | "):
@@ -2303,6 +2743,11 @@ class MatchPrecincts:
                 )
             if has_tbl_hint:
                 row["HINT_POLY_OIDS"] = r.get("HINT_POLY_OIDS", "") or ""
+            if has_num_guard or has_tbl_num_guard:
+                row["NUM_PAIR"] = r.get("NUM_PAIR", "") or ""
+                row["NUM_WHY"] = r.get("NUM_WHY", "") or ""
+                row["POLY_NUM_PAIR"] = _poly_cell(polys, "NUM_PAIR")
+                row["POLY_NUM_WHY"] = _poly_cell(polys, "NUM_WHY")
             for c in result_fields_upper:
                 row[c] = r.get(c, 0)
             report_rows.append(row)
@@ -2341,18 +2786,25 @@ class MatchPrecincts:
                 )
             if has_tbl_hint:
                 row["HINT_POLY_OIDS"] = ""
+            if has_num_guard or has_tbl_num_guard:
+                row["NUM_PAIR"] = ""
+                row["NUM_WHY"] = ""
+                row["POLY_NUM_PAIR"] = str(p.get("NUM_PAIR", "") or "")
+                row["POLY_NUM_WHY"] = str(p.get("NUM_WHY", "") or "")
             for c in result_fields_upper:
                 row[c] = 0
             report_rows.append(row)
 
         status_order = {
             "MATCHED": 0,
+            "MATCHED_MERGED": 0,
             "CONFLICT_CROSSFIELD": 1,
-            "CONFLICT_DUP_POLY": 2,
-            "CONFLICT_DUP_RESULT": 3,
-            "CONFLICT_AMBIGUOUS": 4,
-            "ORPHAN_RESULT": 5,
-            "ORPHAN_POLYGON": 6,
+            "CONFLICT_NUMBER_ONLY": 2,
+            "CONFLICT_DUP_POLY": 3,
+            "CONFLICT_DUP_RESULT": 4,
+            "CONFLICT_AMBIGUOUS": 5,
+            "ORPHAN_RESULT": 6,
+            "ORPHAN_POLYGON": 7,
         }
         report_rows.sort(key=lambda r: (
             str(r.get("FIPS", "")),

@@ -12,8 +12,9 @@ skill portable.
 
 from __future__ import annotations
 
+import difflib
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 
 # ---------- constants ----------
@@ -247,6 +248,228 @@ def base_key(fips_v, raw) -> str:
     if not f or not n:
         return ""
     return f"{f}{MATCH_KEY_SEPARATOR}{n}"
+
+
+# ---------- number-guard helpers ----------
+#
+# These helpers back the CONFLICT_NUMBER_ONLY grading pass that runs
+# after the bipartite matcher settles. They let the toolbox tell apart
+# a legitimate number-only match (e.g. AZ Coconino: 16 polygons all
+# named "FLAGSTAFF", distinguished only by PR) from a silent reused-
+# number collision (AZ Maricopa reprecincting: result "0555 ODESSA"
+# landing on retired polygon "NVP 1" that happens to carry PR=0555).
+# The grader relies on three separate signals: names unrelated at the
+# pair level, PRIOR_PNAME showing the number changed hands, and
+# county-wide staleness.
+
+# A leading precinct number followed by (optional) separator and
+# a letter boundary: "02 ALPINE", "01 - FLAGSTAFF", "201_NAME".
+# Deliberately rejects AK-style "19-605 NAME" where a dash is flanked
+# by digits on both sides (that is a composite code handled by
+# _RESULT_CODE_PREFIX_RE, not a precinct number).
+_PRECINCT_LEADING_NUM_RE = re.compile(r"^(\d+)\s*-?\s*(?=[A-Za-z_])")
+
+# Trailing "(NNN)" or "(NNN.NN)" annotation carrying the precinct
+# number (AZ Gila's "GLOBE #1 (100)" style).
+_PRECINCT_TRAILING_NUM_RE = re.compile(r"\((\d+)(?:\.\d+)?\)\s*$")
+
+# Trailing parenthetical that is NOT a number ("(part)", etc.) -- used
+# by bare_name to strip cartography metadata without borrowing from
+# norm_pname's annotation strip (which only handles PART / digits).
+_TRAILING_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
+
+# "#" + digits: read as " NO " + digits for relatedness comparisons.
+_HASH_RE = re.compile(r"#")
+
+# Generic polygon-name patterns that carry no identity on their own.
+_GENERIC_NAME_RE = re.compile(
+    r"^(PRECINCT|PCT|PREC|DISTRICT|DIST|WARD|VOTING\s+PRECINCT)\s*\d*$"
+)
+
+# Significant-word drop list for the shared-word check in names_related.
+# Directional / generic tokens shared by many unrelated precinct names
+# must not count as evidence of relation.
+_GENERIC_TOKENS = frozenset({
+    "PRECINCT", "PCT", "PREC", "WARD", "DISTRICT", "DIST", "VOTING",
+    "NORTH", "SOUTH", "EAST", "WEST",
+    "N", "S", "E", "W", "NE", "NW", "SE", "SW",
+    "CITY", "TOWN", "TOWNSHIP", "TWP", "VILLAGE",
+    "NO", "NUM", "THE", "OF", "AND", "AT", "IN",
+})
+
+
+def precinct_number(raw):
+    """Extract the precinct number carried in a name. A trailing
+    "(340)" / "(340.00)" annotation wins over a leading "02 " /
+    "01 - " / "201_" number. Returns None when no number is present.
+    AK-style "19-605 NAME" prefixes return None here on purpose;
+    extract_result_code_prefix handles those as composite codes."""
+    if _is_blank(raw):
+        return None
+    s = str(raw).strip()
+    m = _PRECINCT_TRAILING_NUM_RE.search(s)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    m = _PRECINCT_LEADING_NUM_RE.match(s)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def pr_number(raw):
+    """Return int(float(PR)) so "040" and "40" compare equal, and
+    "0140" is 140. Returns None if PR is blank or non-numeric (e.g.
+    AK's "01-600", which carries a composite district-precinct code
+    rather than a precinct number)."""
+    if _is_blank(raw):
+        return None
+    s = str(raw).strip().strip("'")
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        return None
+
+
+def bare_name(raw):
+    """Canonical bare precinct-name form for relatedness comparisons:
+    upper-case, "#" read as " NO ", leading precinct number and
+    trailing (parenthetical) annotations stripped, then the existing
+    norm_pname + strip_ballot_suffix + _clean_variant pipeline.
+    Returns "" when nothing identifying remains."""
+    if _is_blank(raw):
+        return ""
+    s = str(raw).strip().strip("'").upper()
+    s = _HASH_RE.sub(" NO ", s)
+    # Trailing "(NNN)" / "(NNN.NN)" annotation.
+    s = _PRECINCT_TRAILING_NUM_RE.sub("", s).strip()
+    # Trailing non-numeric parentheticals ("(part)", other metadata).
+    s = _TRAILING_PAREN_RE.sub("", s).strip()
+    # Leading precinct number.
+    s = _PRECINCT_LEADING_NUM_RE.sub("", s).strip()
+    n = strip_ballot_suffix(norm_pname(s))
+    if not n:
+        return ""
+    cleaned = _clean_variant(n)
+    return cleaned if cleaned else n
+
+
+def is_generic_name(name, county_polygon_bare_counts):
+    """True when the polygon's bare name is a generic placeholder:
+    blank, pure digits, matches PRECINCT/DISTRICT/WARD + optional
+    digits, or is shared by two+ polygons in the same county (e.g.
+    AZ Coconino's 16 polygons all bare-named FLAGSTAFF). The caller
+    provides a Counter mapping each county's bare names to their
+    polygon count."""
+    b = bare_name(name)
+    if not b:
+        return True
+    if b.isdigit():
+        return True
+    if _GENERIC_NAME_RE.match(b):
+        return True
+    try:
+        if county_polygon_bare_counts.get(b, 0) >= 2:
+            return True
+    except AttributeError:
+        pass
+    return False
+
+
+def _name_tokens(bare):
+    """Significant tokens of a bare name: drop digit-only tokens and
+    generic directional / ordinal words."""
+    if not bare:
+        return set()
+    toks = set()
+    for tok in bare.replace("-", " ").split():
+        if not tok or tok.isdigit():
+            continue
+        if tok in _GENERIC_TOKENS:
+            continue
+        toks.add(tok)
+    return toks
+
+
+def _digits_only_differ(a, b):
+    """True when a and b are identical with digits stripped. Gates
+    the typo check so GLOBE NO 1 and GLOBE NO 2 are not called typos
+    of each other."""
+    a_nd = re.sub(r"\d+", "", a).strip()
+    b_nd = re.sub(r"\d+", "", b).strip()
+    return a_nd == b_nd and a != b
+
+
+def _one_typo(a, b):
+    """True when a and b are within one insert/delete/substitute of
+    each other. Callers gate by length and first letter."""
+    if a == b:
+        return False
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for x, y in zip(a, b) if x != y) == 1
+    shorter, longer = (a, b) if la < lb else (b, a)
+    i = j = 0
+    skipped = False
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] != longer[j]:
+            if skipped:
+                return False
+            skipped = True
+            j += 1
+            continue
+        i += 1
+        j += 1
+    return True
+
+
+def names_related(a_names, b_names):
+    """Return True when any name on side A relates to any on side B.
+    Relations considered: equal bare form, shared significant word,
+    one-is-prefix-of-the-other, one-char typo with same first letter
+    and both >=6 chars (and not digits-only-differ), or difflib ratio
+    >=0.75 with same first letter and both >=5 chars. Each side is a
+    sequence of raw names; blanks are ignored."""
+    a_bare = [bare_name(n) for n in (a_names or []) if n]
+    a_bare = [n for n in a_bare if n]
+    b_bare = [bare_name(n) for n in (b_names or []) if n]
+    b_bare = [n for n in b_bare if n]
+    if not a_bare or not b_bare:
+        return False
+    for an in a_bare:
+        an_toks = _name_tokens(an)
+        for bn in b_bare:
+            if an == bn:
+                return True
+            bn_toks = _name_tokens(bn)
+            if an_toks & bn_toks:
+                return True
+            if len(an) >= 3 and len(bn) >= 3:
+                if an.startswith(bn) or bn.startswith(an):
+                    return True
+            if (
+                len(an) >= 6
+                and len(bn) >= 6
+                and an[0] == bn[0]
+                and not _digits_only_differ(an, bn)
+                and _one_typo(an, bn)
+            ):
+                return True
+            if (
+                len(an) >= 5
+                and len(bn) >= 5
+                and an[0] == bn[0]
+                and difflib.SequenceMatcher(None, an, bn).ratio() >= 0.75
+            ):
+                return True
+    return False
 
 
 # ---------- composite host helpers ----------

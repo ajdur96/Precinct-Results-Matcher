@@ -126,6 +126,18 @@ no need to type them.
   the input table has rows that should have aggregated together but didn't.
 - `CONFLICT_AMBIGUOUS` — multiple polygons AND multiple result rows under
   the same key.
+- `CONFLICT_NUMBER_ONLY` — the bipartite matcher paired a polygon and a
+  result row on the PR number alone (both match sources are `pr` /
+  `pr_*`), but at least one of three red flags fired: the names on the
+  two sides are unrelated (`UNRELATED_NAMES`), the polygon's
+  `PRIOR_PNAME` shows the number changed hands between elections
+  (`PRIOR_CHANGED_HANDS`), or the county's result precinct numbers run
+  past the polygon layer's highest `PR` (`COUNTY_STALE`). Each side
+  keeps its own base key; `NUM_PAIR` carries the partner side's base
+  key and `NUM_WHY` lists the firing codes. Usually means the polygon
+  layer is stale for that county — pull a refreshed shapefile. The
+  status survives a refresh until you resolve it with `EDIT_ACTION`
+  (dissolve, aggregate, or edit `MATCH` on both sides to agree).
 
 ### Intentional merges via `EDIT_ACTION`
 

@@ -115,7 +115,9 @@ def phase_timer(label):
 
 
 EXPECTED_CSV_COLUMNS = ["sta", "yr", "fips", "cname", "pname", "vf_pname"]
-EXPECTED_SHP_FIELDS = ["FIPS", "CNAME", "PNAME", "PR"]
+REQUIRED_SHP_FIELDS = ["FIPS", "PNAME", "PR"]
+OPTIONAL_SHP_FIELDS = ["CNAME", "SD", "LD"]
+CANONICAL_SHP_FIELDS = REQUIRED_SHP_FIELDS + OPTIONAL_SHP_FIELDS
 
 
 # ---------- Normalization helpers ----------
@@ -542,13 +544,21 @@ class MatchPrecincts:
             arcpy.AddMessage("Refresh complete.")
             return
 
-        # --- Validate feature-layer fields ---
-        shp_fields = {f.name for f in arcpy.ListFields(features_input)}
-        missing_shp = [f for f in EXPECTED_SHP_FIELDS if f not in shp_fields]
-        if missing_shp:
-            arcpy.AddWarning(
-                f"Precinct feature layer missing expected fields "
-                f"{missing_shp} - schema may have drifted; results may degrade."
+        # --- Validate feature-layer fields (case-insensitive) ---
+        shp_fields_ci = {f.name.upper() for f in arcpy.ListFields(features_input)}
+        missing_required = [f for f in REQUIRED_SHP_FIELDS
+                            if f.upper() not in shp_fields_ci]
+        if missing_required:
+            raise arcpy.ExecuteError(
+                f"Precinct feature layer missing required fields "
+                f"{missing_required}. Cannot proceed."
+            )
+        missing_optional = [f for f in OPTIONAL_SHP_FIELDS
+                            if f.upper() not in shp_fields_ci]
+        if missing_optional:
+            arcpy.AddMessage(
+                f"Precinct feature layer has no "
+                f"{missing_optional} - those columns will be blank in outputs."
             )
 
         # --- Aggregate input table by (fips5, aggregation_name) ---
@@ -676,14 +686,15 @@ class MatchPrecincts:
         # Build the SQL per field type -- comparing a numeric FIPS to '' fails
         # with ERROR 000358, so we only use the string form on string fields.
         src_field_info = {f.name: f for f in arcpy.ListFields(features_input)}
+        src_field_ci = {f.name.upper(): f for f in arcpy.ListFields(features_input)}
         _NUMERIC_TYPES = {"Integer", "SmallInteger", "BigInteger",
                           "Double", "Single", "OID"}
 
         def _nonempty_clause(fname):
-            info = src_field_info.get(fname)
+            info = src_field_ci.get(fname.upper())
             if info is None:
                 return None
-            delim = arcpy.AddFieldDelimiters(features_input, fname)
+            delim = arcpy.AddFieldDelimiters(features_input, info.name)
             if info.type in _NUMERIC_TYPES:
                 return f"{delim} IS NOT NULL AND {delim} <> 0"
             return f"{delim} IS NOT NULL AND {delim} <> ''"
@@ -726,6 +737,24 @@ class MatchPrecincts:
                 )
         if not filtered_copied:
             arcpy.management.CopyFeatures(features_input, pre_dissolve)
+
+        # Canonicalize field capitalization on the dissolve copy so downstream
+        # code can reference "PNAME"/"PR"/"CNAME"/"FIPS"/"SD"/"LD" literally
+        # regardless of how the source shapefile cased them (e.g. ID 2026 ships
+        # as Pname / Pr / FIPS).
+        existing = {f.name: f.name for f in arcpy.ListFields(pre_dissolve)}
+        existing_upper = {n.upper(): n for n in existing}
+        for canonical in CANONICAL_SHP_FIELDS:
+            actual = existing_upper.get(canonical)
+            if actual and actual != canonical:
+                try:
+                    arcpy.management.AlterField(
+                        pre_dissolve, actual, canonical, canonical
+                    )
+                except Exception as e:
+                    arcpy.AddWarning(
+                        f"Could not rename {actual} -> {canonical}: {e}"
+                    )
 
         pre_fields = {f.name for f in arcpy.ListFields(pre_dissolve)}
         has_pname = "PNAME" in pre_fields
@@ -1354,6 +1383,12 @@ class MatchPrecincts:
         _MKL = MATCH_KEY_LEN
         # --- Read PR + PRIOR_PNAME + PRIOR_PR per polygon OID ---
         fc_fields = {f.name for f in arcpy.ListFields(work_fc)}
+        if "PNAME" not in fc_fields or "PR" not in fc_fields:
+            arcpy.AddMessage(
+                "Number-only grading pass skipped: polygon layer has no "
+                "PNAME / PR fields."
+            )
+            return
         has_prior_pname = "PRIOR_PNAME" in fc_fields
         has_prior_pr = "PRIOR_PR" in fc_fields
         read_fields = ["OID@", "FIPS", "PNAME", "PR"]
@@ -2639,7 +2674,10 @@ class MatchPrecincts:
         has_mismatch = "PNAME_PR_MISMATCH" in existing_fc_fields
         has_source = "MATCH_SOURCE" in existing_fc_fields
         has_num_guard = {"NUM_PAIR", "NUM_WHY"} <= existing_fc_fields
-        poly_fields = ["OID@", "FIPS", "CNAME"]
+        has_cname_fc = "CNAME" in existing_fc_fields
+        poly_fields = ["OID@", "FIPS"]
+        if has_cname_fc:
+            poly_fields.append("CNAME")
         for f in ("PNAME", "PR", "MATCH", "MATCH_STATUS"):
             if f in existing_fc_fields or f in ("MATCH", "MATCH_STATUS"):
                 poly_fields.append(f)

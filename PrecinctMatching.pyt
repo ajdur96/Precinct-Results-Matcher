@@ -738,54 +738,46 @@ class MatchPrecincts:
         if not filtered_copied:
             arcpy.management.CopyFeatures(features_input, pre_dissolve)
 
-        # Canonicalize field capitalization on the dissolve copy so downstream
-        # code can reference "PNAME"/"PR"/"CNAME"/"FIPS"/"SD"/"LD" literally
+        # Build a canonical->actual field-name map so we can read PNAME/PR/etc
         # regardless of how the source shapefile cased them (e.g. ID 2026 ships
-        # as Pname / Pr / FIPS).
-        existing = {f.name: f.name for f in arcpy.ListFields(pre_dissolve)}
-        existing_upper = {n.upper(): n for n in existing}
-        for canonical in CANONICAL_SHP_FIELDS:
-            actual = existing_upper.get(canonical)
-            if actual and actual != canonical:
-                try:
-                    arcpy.management.AlterField(
-                        pre_dissolve, actual, canonical, canonical
-                    )
-                except Exception as e:
-                    arcpy.AddWarning(
-                        f"Could not rename {actual} -> {canonical}: {e}"
-                    )
-
-        pre_fields = {f.name for f in arcpy.ListFields(pre_dissolve)}
-        has_pname = "PNAME" in pre_fields
-        has_pr = "PR" in pre_fields
+        # as Pname / Pr / FIPS). File geodatabases compare field names case-
+        # insensitively, so AlterField("Pname"->"PNAME") is a no-op; the
+        # canonical case is forced on the Dissolve OUTPUT instead, where the
+        # new FIRST_<name> columns don't collide with anything.
+        pre_field_map = {f.name.upper(): f.name
+                         for f in arcpy.ListFields(pre_dissolve)}
+        fips_actual = pre_field_map.get("FIPS")
+        pname_actual = pre_field_map.get("PNAME")
+        pr_actual = pre_field_map.get("PR")
+        has_pname = pname_actual is not None
+        has_pr = pr_actual is not None
 
         new_fields = []
-        if "BASE_PNAME" not in pre_fields:
+        if "BASE_PNAME" not in pre_field_map:
             new_fields.append(["BASE_PNAME", "TEXT", None, 100])
-        if "BASE_PR" not in pre_fields:
+        if "BASE_PR" not in pre_field_map:
             new_fields.append(["BASE_PR", "TEXT", None, 100])
         add_fields_safe(pre_dissolve, new_fields)
 
-        upd_fields = ["FIPS"]
+        upd_fields = [fips_actual]
         if has_pname:
-            upd_fields.append("PNAME")
+            upd_fields.append(pname_actual)
         if has_pr:
-            upd_fields.append("PR")
+            upd_fields.append(pr_actual)
         upd_fields += ["BASE_PNAME", "BASE_PR"]
 
         with arcpy.da.UpdateCursor(pre_dissolve, upd_fields) as cur:
             for row in cur:
                 vals = list(row)
                 d = dict(zip(upd_fields, vals))
-                f5 = fips5(d["FIPS"])
-                pname_raw = d.get("PNAME", "") if has_pname else ""
-                pr_raw = d.get("PR", "") if has_pr else ""
+                f5 = fips5(d[fips_actual])
+                pname_raw = d.get(pname_actual, "") if has_pname else ""
+                pr_raw = d.get(pr_actual, "") if has_pr else ""
                 bp = strip_ballot_suffix(norm_pname(pname_raw))
                 br = strip_ballot_suffix(norm_pname(pr_raw))
                 d["BASE_PNAME"] = bp
                 d["BASE_PR"] = br
-                d["FIPS"] = d["FIPS"] if d["FIPS"] not in (None, "") else ""
+                d[fips_actual] = d[fips_actual] if d[fips_actual] not in (None, "") else ""
                 cur.updateRow([d[f] for f in upd_fields])
 
         # --- Dissolve on (FIPS, BASE_PNAME, BASE_PR) ---
@@ -797,10 +789,16 @@ class MatchPrecincts:
         release_dataset(work_fc, active_map)
 
         oid_fld = arcpy.Describe(pre_dissolve).OIDFieldName
+        # stat_fields carries (actual_name, canonical_upper) pairs so we can
+        # rename the FIRST_<actual> output columns back to canonical case
+        # after Dissolve.
         stat_fields = []
-        for f in ("CNAME", "PNAME", "PR", "SD", "LD"):
-            if f in pre_fields:
-                stat_fields.append([f, "FIRST"])
+        stat_canonical = []
+        for canonical in ("CNAME", "PNAME", "PR", "SD", "LD"):
+            actual = pre_field_map.get(canonical)
+            if actual:
+                stat_fields.append([actual, "FIRST"])
+                stat_canonical.append((actual, canonical))
         stat_fields.append([oid_fld, "COUNT"])
 
         arcpy.management.Dissolve(
@@ -813,17 +811,23 @@ class MatchPrecincts:
         arcpy.management.Delete(pre_dissolve)
         arcpy.AddMessage(f"  [dissolve] {time.perf_counter() - _t:.1f}s")
 
-        # Rename FIRST_<field> back to <field>
-        work_fields = {f.name for f in arcpy.ListFields(work_fc)}
-        for orig in ("CNAME", "PNAME", "PR", "SD", "LD"):
-            stat_name = f"FIRST_{orig}"
-            if stat_name in work_fields and orig not in work_fields:
+        # Rename FIRST_<actual> back to canonical UPPER form. The dissolve
+        # output names come from the actual source field, so FIRST_Pname on
+        # an Idaho shapefile becomes PNAME here.
+        work_field_map = {f.name.upper(): f.name
+                          for f in arcpy.ListFields(work_fc)}
+        for actual, canonical in stat_canonical:
+            stat_name = f"FIRST_{actual}"
+            stat_name_actual = work_field_map.get(stat_name.upper())
+            if stat_name_actual and canonical not in work_field_map:
                 try:
                     arcpy.management.AlterField(
-                        work_fc, stat_name, orig, orig
+                        work_fc, stat_name_actual, canonical, canonical
                     )
                 except Exception as e:
-                    arcpy.AddWarning(f"Rename {stat_name} -> {orig} failed: {e}")
+                    arcpy.AddWarning(
+                        f"Rename {stat_name_actual} -> {canonical} failed: {e}"
+                    )
         work_fields = {f.name for f in arcpy.ListFields(work_fc)}
         count_name = f"COUNT_{oid_fld}"
         if count_name in work_fields and "DISSOLVE_COUNT" not in work_fields:

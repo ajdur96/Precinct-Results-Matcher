@@ -58,6 +58,7 @@ try:
     from matchnorm import (
         MATCH_KEY_LEN,
         MATCH_KEY_SEPARATOR,
+        NUMBER_KEY_SOURCE,
         RACE_PREFIXES,
         RISKY_SOURCE_SUFFIXES,
         bare_name,
@@ -66,18 +67,23 @@ try:
         classify_with_merge,
         composite_tail_segments,
         detect_races,
+        drop_ambiguous_number_keys,
         extract_result_code_prefix,
         fips5,
+        is_bucket,
         is_clean_status,
         is_generic_name,
         max_bipartite_match_weighted,
+        name_numbers,
         name_variants,
         names_related,
         norm_pname,
+        number_key,
         polygon_name_variants,
-        precinct_number,
+        polygon_number,
         pr_number,
         race_margin_from_cols,
+        result_number,
         race_summary_columns,
         strip_ballot_suffix,
         _clean_prior_pname,
@@ -350,7 +356,17 @@ class MatchPrecincts:
         )
         p_review.value = False
 
-        return [p_tbl, p_shp, p_elec, p_refresh, p_prior, p_export_shp, p_review]
+        p_bucket = arcpy.Parameter(
+            displayName="Ignore absentee / provisional / early-vote rows when flagging county issues",
+            name="ignore_bucket_rows",
+            datatype="GPBoolean",
+            parameterType="Optional",
+            direction="Input",
+        )
+        p_bucket.value = True
+
+        return [p_tbl, p_shp, p_elec, p_refresh, p_prior, p_export_shp,
+                p_review, p_bucket]
 
     def isLicensed(self):
         return True
@@ -365,11 +381,13 @@ class MatchPrecincts:
         prior_input = parameters[4].valueAsText if parameters[4].value else None
         export_shp = bool(parameters[5].value) if len(parameters) > 5 else False
         write_review = bool(parameters[6].value) if len(parameters) > 6 else False
+        ignore_buckets = bool(parameters[7].value) if len(parameters) > 7 else False
 
         # Stash on self so _build_joined_and_report can trigger the export(s)
         # after rebuilding the deliverable in both initial and refresh paths.
         self._export_shp = export_shp
         self._write_review = write_review
+        self._ignore_buckets = ignore_buckets
         self._state = None
         self._year = None
         self._gdb_folder = None
@@ -630,18 +648,22 @@ class MatchPrecincts:
             code_prefix = extract_result_code_prefix(row.get("PNAME", ""))
             if code_prefix:
                 add_variants(code_prefix, "pr")
-                # Canonical integer form so a polygon PR="040" matches
-                # a result code "40" (AZ Pinal: "040 APACHE JUNCTION
-                # SUPERSTITI" vs polygon PR 40). See TOOLBOX_NUMBER_GUARD.
-                cpn = pr_number(code_prefix)
-                if cpn is not None and fips:
-                    k_pn = f"{fips}{MATCH_KEY_SEPARATOR}#PR#{cpn}"
-                    if k_pn not in seen:
-                        cands.append((k_pn, "pr"))
-                        seen.add(k_pn)
+            # Canonical number key from the name ("040 APACHE JUNCTION",
+            # "AHSAHKA #11", VF_PNAME "003"), so it meets the polygon's
+            # PR-derived number. Bucket rows never get one.
+            k_num = number_key(fips, result_number(
+                row.get("PNAME", ""), row.get("VF_PNAME", "")))
+            if k_num and k_num not in seen:
+                cands.append((k_num, NUMBER_KEY_SOURCE))
+                seen.add(k_num)
             return cands
 
         agg["CANDIDATES"] = agg.apply(_row_candidates, axis=1)
+        agg["BUCKET"] = agg.apply(
+            lambda r: 1 if (is_bucket(r.get("PNAME", ""))
+                            or is_bucket(r.get("VF_PNAME", ""))) else 0,
+            axis=1,
+        )
         # Keep ALT_KEY populated for refresh-mode compatibility (unused in v4
         # matching, but write_report / older pathways may still read it).
         agg["ALT_KEY"] = agg.apply(
@@ -902,15 +924,14 @@ class MatchPrecincts:
                         cands.append((k, v_src))
                         seen.add(k)
 
-                # Canonical integer PR variant so polygon PR="040" and
-                # result code "40" collide. Mirrors the result side in
-                # _row_candidates. TOOLBOX_NUMBER_GUARD.md.
-                pn = pr_number(d.get("PR"))
-                if pn is not None and f5:
-                    k_pn = f"{f5}{MATCH_KEY_SEPARATOR}#PR#{pn}"
-                    if k_pn not in seen:
-                        cands.append((k_pn, "pr"))
-                        seen.add(k_pn)
+                # Canonical number key: PR first (decoding Idaho's
+                # 17-digit code), the name only when PR has none.
+                # Mirrors the result side in _row_candidates.
+                k_num = number_key(f5, polygon_number(
+                    d.get("PR"), d.get("PNAME"), f5))
+                if k_num and k_num not in seen:
+                    cands.append((k_num, NUMBER_KEY_SOURCE))
+                    seen.add(k_num)
 
                 poly_rows.append({
                     "oid": d["OID@"],
@@ -921,6 +942,13 @@ class MatchPrecincts:
                     "fips5": f5,
                     "pname_raw": str(d.get("PNAME", "") or ""),
                 })
+
+        res_cands, poly_cands = drop_ambiguous_number_keys(
+            list(agg["CANDIDATES"]), [p["candidates"] for p in poly_rows]
+        )
+        agg["CANDIDATES"] = pd.Series(res_cands, index=agg.index, dtype=object)
+        for p, cands in zip(poly_rows, poly_cands):
+            p["candidates"] = cands
 
         _t = time.perf_counter()
         (poly_key, res_key, match_pairs,
@@ -1216,6 +1244,8 @@ class MatchPrecincts:
             # NUM_WHY is a comma-joined list of grading codes.
             ["NUM_PAIR", "TEXT", None, MATCH_KEY_LEN],
             ["NUM_WHY", "TEXT", None, 60],
+            # 1 on countywide absentee / provisional / early-vote rows.
+            ["BUCKET", "SHORT"],
         ]
         result_field_specs = [[c.upper(), "LONG"] for c in result_cols]
         # Summary fields: TOTAL as LONG (big counts), MARGIN as DOUBLE (%).
@@ -1238,6 +1268,8 @@ class MatchPrecincts:
             if not is_clean_status(s):
                 bad_county_fips.add(poly_fips_by_oid.get(oid) or "")
         for idx, s in res_status.items():
+            if self._ignore_buckets and agg.at[idx, "BUCKET"]:
+                continue
             if not is_clean_status(s):
                 bad_county_fips.add(agg.at[idx, "FIPS"])
         bad_county_fips.discard("")
@@ -1247,7 +1279,7 @@ class MatchPrecincts:
              "MATCH", "MATCH_STATUS", "MATCH_SOURCE",
              "COUNTY_HAS_ISSUES", "SPLIT_COUNT",
              "RESULT_SUGGEST_KEY", "RESULT_SUGGEST_REASON",
-             "NUM_PAIR", "NUM_WHY"]
+             "NUM_PAIR", "NUM_WHY", "BUCKET"]
             + [c.upper() for c in result_cols]
             + [name for total, margin, *_ in race_summaries for name in (total, margin)]
         )
@@ -1270,6 +1302,7 @@ class MatchPrecincts:
                     rs_reason,
                     "",  # NUM_PAIR -- filled by _grade_number_only_matches
                     "",  # NUM_WHY
+                    int(row.get("BUCKET") or 0),
                 ]
                 for c in result_cols:
                     v = row.get(c)
@@ -1429,7 +1462,7 @@ class MatchPrecincts:
             bn = bare_name(pd_["pname_raw"])
             if bn:
                 county_poly_bare[f5][bn] += 1
-            pv = pr_number(pd_["pr_raw"])
+            pv = polygon_number(pd_["pr_raw"], pd_["pname_raw"], f5)
             if pv is not None:
                 county_poly_prs[f5].append(pv)
                 if pv > county_poly_max_pr.get(f5, -1):
@@ -1441,13 +1474,14 @@ class MatchPrecincts:
             f5 = fips5(agg.at[idx, "FIPS"])
             if not f5:
                 continue
-            for raw in (agg.at[idx, "PNAME"] if "PNAME" in agg.columns else "",
-                        agg.at[idx, "VF_PNAME"] if "VF_PNAME" in agg.columns else ""):
-                n = precinct_number(raw)
-                if n is not None:
-                    county_res_nums[f5].append(n)
-                    if n > county_res_max_num.get(f5, -1):
-                        county_res_max_num[f5] = n
+            n = result_number(
+                agg.at[idx, "PNAME"] if "PNAME" in agg.columns else "",
+                agg.at[idx, "VF_PNAME"] if "VF_PNAME" in agg.columns else "",
+            )
+            if n is not None:
+                county_res_nums[f5].append(n)
+                if n > county_res_max_num.get(f5, -1):
+                    county_res_max_num[f5] = n
 
         # --- Pass 1: identify number-only pairs and compute non-staleness codes ---
         def _is_pr_src(src):
@@ -1479,15 +1513,21 @@ class MatchPrecincts:
             # RESULT row (so the result still thinks the PR number
             # belongs to the old precinct) but doesn't match this
             # polygon's CURRENT name (the polygon has been relabeled,
-            # so the number changed hands).
+            # so the number changed hands). A generic current or prior
+            # name ("1", "Precinct #4", prior "13") carries no name, so
+            # it can't show the number moving (Idaho Fremont, Shoshone).
             prior_pn = pd_["prior_pname"]
             prior_pr = pd_["prior_pr"]
-            if prior_pn and not any(
-                prior_pr.startswith(p) for p in _PRIOR_PLACEHOLDER_PREFIXES
+            if (
+                not generic
+                and prior_pn
+                and not is_generic_name(prior_pn, {})
+                and not any(prior_pr.startswith(p)
+                            for p in _PRIOR_PLACEHOLDER_PREFIXES)
             ):
-                this_pr = pr_number(pd_["pr_raw"])
-                prior_num_in_name = precinct_number(prior_pn)
-                prior_pr_num = pr_number(prior_pr)
+                this_pr = polygon_number(pd_["pr_raw"], pd_["pname_raw"], f5)
+                prior_num_in_name = name_numbers(prior_pn)
+                prior_pr_num = pr_number(prior_pr, f5)
                 number_match = (
                     this_pr is not None
                     and (prior_num_in_name == this_pr
@@ -1790,6 +1830,19 @@ class MatchPrecincts:
                     new_row += [num_pair, num_why]
                 cur.updateRow(new_row)
 
+        if "BUCKET" not in {f.name for f in arcpy.ListFields(work_tbl)}:
+            add_fields_safe(work_tbl, [["BUCKET", "SHORT"]])
+            with arcpy.da.UpdateCursor(
+                    work_tbl, ["PNAME", "VF_PNAME", "BUCKET"]) as cur:
+                for pn, vf, _b in cur:
+                    cur.updateRow(
+                        [pn, vf, 1 if (is_bucket(pn) or is_bucket(vf)) else 0])
+        bucket_oids = set()
+        with arcpy.da.SearchCursor(work_tbl, ["OID@", "BUCKET"]) as cur:
+            for oid, b in cur:
+                if b:
+                    bucket_oids.add(oid)
+
         res_status_rows = []
         tbl_read_fields = ["OID@", "FIPS", "MATCH", "MATCH_STATUS",
                            "EDIT_ACTION"]
@@ -1810,7 +1863,8 @@ class MatchPrecincts:
                     and not (edit_action or "").strip()
                 ):
                     s = "CONFLICT_NUMBER_ONLY"
-                res_status_rows.append((oid, fips5(fips_v), s))
+                if not (self._ignore_buckets and oid in bucket_oids):
+                    res_status_rows.append((oid, fips5(fips_v), s))
                 new_row = [oid, fips_v, k, s, edit_action]
                 if tbl_has_num:
                     new_row += [num_pair, num_why]

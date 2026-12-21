@@ -85,6 +85,7 @@ Open the **Match Precinct Results to Geometry** tool:
 | Previous matched precincts (optional) | Prior-election matched-results feature layer (e.g. `WY_2024_Results`). When supplied, adds prior-year context to help resolve orphans without changing auto-match assignments, **and** narrows the retained result-column schema to match the prior FC's (year-translated) so the deliverable schema stays stable across elections. |
 | Also export deliverable as shapefile | When checked, writes the deliverable to `R:\PrecinctDev{YR}\Results\{STATE}_{YR}_Results.shp` (legacy naming) in addition to the GDB FC. The export runs after every build (initial and refresh). If Pro drops null-geometry orphan rows during the shapefile conversion, the tool writes a sibling `{STATE}_{YR}_Results_Orphans.dbf` so sum(shapefile) + sum(orphan dbf) still equals the input table total. |
 | Write review exports | When checked, writes two stripped CSVs next to the match report: `{STATE}_{YR}_ReviewResults.csv` (every row from the working results table — identity + status/diagnostic fields, no vote columns and no race TOTAL/MARGIN) and `{STATE}_{YR}_ReviewPolygons.csv` (every row from the working polygon FC including `OBJECTID` + every diagnostic field). Feeds the `precinct-match-review` skill. Runs on first run and refresh. |
+| Ignore absentee / provisional / early-vote rows when flagging county issues | Checked by default. Result rows tagged `BUCKET = 1` (countywide `ABSENTEE`, `ABS LD24`, `PROVISIONAL`, `EARLY VOTING` …) stay `ORPHAN_RESULT` but don't set `COUNTY_HAS_ISSUES`, so a county whose only leftover is its absentee row drops out of the map filter and review exports. |
 
 The state code and year come from the input table's `sta` and `yr` columns;
 no need to type them.
@@ -166,7 +167,10 @@ still reconcile to the input table total.
 - `DISSOLVE_COUNT` — how many source polygons the auto-dissolve step
   (during first-run matching) collapsed into this feature.
 - `SPLIT_COUNT` — on the working results table: how many input-table
-  rows aggregated into this precinct record.
+  rows aggregated into this precinct record (rows sharing FIPS + the
+  normalized precinct name). Compare against the state's usual value,
+  not 1: Idaho ships 2 rows per precinct, so 8 there means four
+  precincts reported together.
 - `MERGE_COUNT` — on the working FC and the deliverable: how many
   source polygons were intentionally dissolved into this feature on a
   `MATCHED_MERGED` key (see **Intentional merges via `EDIT_ACTION`**).
@@ -178,7 +182,16 @@ still reconcile to the input table total.
 - `MATCH_SOURCE` — which variant source won the auto-match (`pname`,
   `pr`, `pname_clean`, `pname_nosuffix`, `vf_pname_nosubp`, …).
   Carries a `+swap` suffix when the post-match strength-improvement
-  pass changed the pairing.
+  pass changed the pairing. `pr_num` means the pair met on precinct
+  number alone (`MATCH` like `16005-#PR#61`): the polygon's number
+  comes from `PR` (Idaho's 17-digit code decodes to its precinct
+  part), or from its name when `PR` has none; the result's comes from
+  its name (`AHSAHKA #11`, `040 APACHE JUNCTION`), else `VF_PNAME`. A
+  number only pairs when exactly one polygon and one result row in the
+  county carry it, and every such pair goes through the
+  `CONFLICT_NUMBER_ONLY` check.
+- `BUCKET` — on the working results table: 1 on countywide absentee /
+  provisional / early-vote rows. They never take a number key.
 - `COUNTY_HAS_ISSUES` — 1 on every record in a county that holds at
   least one non-clean (not `MATCHED` and not `MATCHED_MERGED`) record.
   Drives the map's definition query so you see affected precincts in

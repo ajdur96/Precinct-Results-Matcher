@@ -105,7 +105,13 @@ def norm_pname(s) -> str:
     s = s.upper().replace("/", "-")
     if not s:
         return ""
-    return "-".join(p.zfill(2) if p.isdigit() else p for p in s.split("-"))
+    s = "-".join(p.zfill(2) if p.isdigit() else p for p in s.split("-"))
+    # Every standalone number to one canonical width so "ARIMO 061",
+    # "ARIMO 61" and "POCATELLO 001" / "POCATELLO 1" compare equal.
+    return _STANDALONE_NUM_RE.sub(lambda m: str(int(m.group(0))).zfill(2), s)
+
+
+_STANDALONE_NUM_RE = re.compile(r"\b\d+\b")
 
 
 def extract_result_code_prefix(s):
@@ -281,9 +287,38 @@ _TRAILING_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
 # "#" + digits: read as " NO " + digits for relatedness comparisons.
 _HASH_RE = re.compile(r"#")
 
-# Generic polygon-name patterns that carry no identity on their own.
+# Generic polygon-name patterns that carry no identity on their own:
+# "PRECINCT 4", "PRECINCT NO 4" (bare_name reads "#" as " NO "),
+# "PRECINCT - 010".
 _GENERIC_NAME_RE = re.compile(
-    r"^(PRECINCT|PCT|PREC|DISTRICT|DIST|WARD|VOTING\s+PRECINCT)\s*\d*$"
+    r"^(PRECINCT|PCT|PREC|DISTRICT|DIST|WARD|VOTING\s+PRECINCT)"
+    r"\s*-?\s*(?:NO\.?\s*)?\d*$"
+)
+
+# A name number at the front, allowing a "#": "#40 HORSESHOE BEND",
+# "06 BANIDA", "007 A", "201_NAME" -- but not "100TH STREET".
+_NAME_LEADING_NUM_RE = re.compile(r"^#?\s*(\d+)(?:\s*-\s*|\s+|_)(?=[A-Za-z])")
+
+# A name number at the end, after "#", "NO", "-" or a space:
+# "AHSAHKA #11", "DENT/HEADQUARTERS # 10", "PRECINCT - 1", "ARIMO 61".
+_NAME_TRAILING_NUM_RE = re.compile(r"(?:#|\bNO\.?|-|\s)\s*(\d+)\s*$")
+
+# AK-style composite code "19-605 NAME" / "01-09": the code is the
+# identity, so no single precinct number is read from such a name.
+_COMPOSITE_CODE_RE = re.compile(r"^\d{1,4}-\d{1,4}(?:\s|$)")
+
+# Longest value accepted as a precinct number. Anything longer is a
+# code (Idaho's 17-digit PR) that pr_number must decode or reject.
+_MAX_PRECINCT_DIGITS = 6
+
+# Source label for the canonical "#PR#<n>" number keys. Not a primary
+# label, so a name edge outranks a number edge in the matcher.
+NUMBER_KEY_SOURCE = "pr_num"
+
+# Countywide absentee / provisional / early-vote result rows: "ABSENTEE",
+# "#90 ABSENTEE", "14-ABSENTEE", "ABS LD24", "ABSENTEE LEGISLATIVE 6".
+_BUCKET_RE = re.compile(
+    r"\b(?:ABSENTEES?|ABS|PROVISIONALS?|EARLY\s+VOT(?:E|ES|ING|ERS))\b"
 )
 
 # Significant-word drop list for the shared-word check in names_related.
@@ -322,18 +357,113 @@ def precinct_number(raw):
     return None
 
 
-def pr_number(raw):
-    """Return int(float(PR)) so "040" and "40" compare equal, and
-    "0140" is 140. Returns None if PR is blank or non-numeric (e.g.
-    AK's "01-600", which carries a composite district-precinct code
-    rather than a precinct number)."""
+def pr_number(raw, fips=None):
+    """Precinct number carried by a PR value, so "040" and "40" compare
+    equal and "0140" is 140. Idaho's 17-digit code (FIPS(5) + 4 digits +
+    precinct(4) + year(4), e.g. 16005 0228 0061 2024) decodes to its
+    precinct part, but only when it starts with the row's own FIPS.
+    Returns None for blank or non-numeric values (AK's composite
+    "01-600") and for any other value too long to be a precinct number."""
     if _is_blank(raw):
         return None
     s = str(raw).strip().strip("'")
+    f = fips5(fips) if fips is not None else ""
+    if (
+        f
+        and len(s) == 17
+        and s.isdigit()
+        and s.startswith(f)
+        and s[13:15] in ("19", "20")
+    ):
+        return int(s[9:13])
     try:
-        return int(float(s))
-    except (TypeError, ValueError):
+        n = int(s) if s.isdigit() else int(float(s))
+    except (TypeError, ValueError, OverflowError):
         return None
+    if n < 0 or len(str(n)) > _MAX_PRECINCT_DIGITS:
+        return None
+    return n
+
+
+def name_numbers(raw):
+    """Precinct number carried in a name. A leading number ("06 BANIDA",
+    "#40 HORSESHOE BEND") or trailing "(340)" annotation wins; otherwise
+    a trailing "#11" / "# 10" / "- 1" / " 61", or a digits-only name
+    ("005"). None when the name carries no number, when the trailing
+    number is the tail of an "N-N" code ("LEWISTON 1-1"), or when the
+    name starts with an AK-style composite code ("19-605 NAME")."""
+    if _is_blank(raw):
+        return None
+    s = str(raw).strip().strip("'").upper()
+    if not s or _COMPOSITE_CODE_RE.match(s):
+        return None
+    n = None
+    m = _PRECINCT_TRAILING_NUM_RE.search(s) or _NAME_LEADING_NUM_RE.match(s)
+    if m:
+        n = int(m.group(1))
+    elif s.isdigit():
+        n = int(s)
+    else:
+        m = _NAME_TRAILING_NUM_RE.search(s)
+        if m and not s[:m.start()].rstrip().rstrip("-").rstrip()[-1:].isdigit():
+            n = int(m.group(1))
+    if n is None or len(str(n)) > _MAX_PRECINCT_DIGITS:
+        return None
+    return n
+
+
+def is_bucket(raw):
+    """True for a countywide absentee / provisional / early-vote result
+    row ("ABSENTEE", "#90 ABSENTEE", "ABS LD24"). These have no polygon
+    and must never take a number key."""
+    if _is_blank(raw):
+        return False
+    return bool(_BUCKET_RE.search(str(raw).upper()))
+
+
+def result_number(pname, vf_pname=""):
+    """Precinct number for a result row: from PNAME, else VF_PNAME.
+    None for bucket rows."""
+    if is_bucket(pname) or is_bucket(vf_pname):
+        return None
+    n = name_numbers(pname)
+    return n if n is not None else name_numbers(vf_pname)
+
+
+def polygon_number(pr, pname, fips=None):
+    """Precinct number for a polygon: from PR, else the name. PR wins
+    because names can carry a different number (AZ Maricopa "NVP 18"
+    is precinct 564)."""
+    n = pr_number(pr, fips)
+    return n if n is not None else name_numbers(pname)
+
+
+def number_key(fips_v, n):
+    """Canonical number match key, e.g. "16005-#PR#61"."""
+    f = fips5(fips_v)
+    if not f or n is None:
+        return ""
+    return f"{f}{MATCH_KEY_SEPARATOR}#PR#{n}"
+
+
+def drop_ambiguous_number_keys(res_cand_lists, poly_cand_lists):
+    """A number key only counts when it points at exactly one row on
+    each side. Takes the result rows' and polygons' candidate lists of
+    (key, source) tuples and returns both lists with every
+    NUMBER_KEY_SOURCE key held by 0 or 2+ rows on either side removed."""
+    res_count = Counter(k for cands in res_cand_lists
+                        for k, s in cands if s == NUMBER_KEY_SOURCE)
+    poly_count = Counter(k for cands in poly_cand_lists
+                         for k, s in cands if s == NUMBER_KEY_SOURCE)
+
+    def _keep(k, s):
+        return (s != NUMBER_KEY_SOURCE
+                or (res_count[k] == 1 and poly_count[k] == 1))
+
+    return (
+        [[(k, s) for k, s in cands if _keep(k, s)] for cands in res_cand_lists],
+        [[(k, s) for k, s in cands if _keep(k, s)] for cands in poly_cand_lists],
+    )
 
 
 def bare_name(raw):
@@ -405,16 +535,36 @@ def _digits_only_differ(a, b):
     return a_nd == b_nd and a != b
 
 
+def _name_core(bare):
+    """Significant tokens of a bare name in their original order, so
+    "WEIPPE NO 09" compares as "WEIPPE"."""
+    if not bare:
+        return ""
+    return " ".join(
+        tok for tok in bare.replace("-", " ").split()
+        if tok and not tok.isdigit() and tok not in _GENERIC_TOKENS
+    )
+
+
 def _one_typo(a, b):
-    """True when a and b are within one insert/delete/substitute of
-    each other. Callers gate by length and first letter."""
+    """True when a and b are within one insert/delete/substitute or one
+    swap of neighbouring letters ("WEIPPE" / "WIEPPE"). Callers gate by
+    length and first letter."""
     if a == b:
         return False
     la, lb = len(a), len(b)
     if abs(la - lb) > 1:
         return False
     if la == lb:
-        return sum(1 for x, y in zip(a, b) if x != y) == 1
+        diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if len(diffs) == 1:
+            return True
+        return (
+            len(diffs) == 2
+            and diffs[1] == diffs[0] + 1
+            and a[diffs[0]] == b[diffs[1]]
+            and a[diffs[1]] == b[diffs[0]]
+        )
     shorter, longer = (a, b) if la < lb else (b, a)
     i = j = 0
     skipped = False
@@ -433,10 +583,12 @@ def _one_typo(a, b):
 def names_related(a_names, b_names):
     """Return True when any name on side A relates to any on side B.
     Relations considered: equal bare form, shared significant word,
-    one-is-prefix-of-the-other, one-char typo with same first letter
-    and both >=6 chars (and not digits-only-differ), or difflib ratio
-    >=0.75 with same first letter and both >=5 chars. Each side is a
-    sequence of raw names; blanks are ignored."""
+    one-is-prefix-of-the-other, one-char typo or neighbour swap with
+    same first letter and both >=6 chars (and not digits-only-differ),
+    or difflib ratio >=0.75 with same first letter and both >=5 chars.
+    The spelling checks run on the whole bare name and on its core
+    (significant words only), so "WEIPPE #9" and "9 Wieppe" relate.
+    Each side is a sequence of raw names; blanks are ignored."""
     a_bare = [bare_name(n) for n in (a_names or []) if n]
     a_bare = [n for n in a_bare if n]
     b_bare = [bare_name(n) for n in (b_names or []) if n]
@@ -445,31 +597,39 @@ def names_related(a_names, b_names):
         return False
     for an in a_bare:
         an_toks = _name_tokens(an)
+        an_forms = {f for f in (an, _name_core(an)) if f}
         for bn in b_bare:
             if an == bn:
                 return True
             bn_toks = _name_tokens(bn)
             if an_toks & bn_toks:
                 return True
-            if len(an) >= 3 and len(bn) >= 3:
-                if an.startswith(bn) or bn.startswith(an):
-                    return True
-            if (
-                len(an) >= 6
-                and len(bn) >= 6
-                and an[0] == bn[0]
-                and not _digits_only_differ(an, bn)
-                and _one_typo(an, bn)
-            ):
-                return True
-            if (
-                len(an) >= 5
-                and len(bn) >= 5
-                and an[0] == bn[0]
-                and difflib.SequenceMatcher(None, an, bn).ratio() >= 0.75
-            ):
-                return True
+            bn_forms = {f for f in (bn, _name_core(bn)) if f}
+            for af in an_forms:
+                for bf in bn_forms:
+                    if _spelling_related(af, bf):
+                        return True
     return False
+
+
+def _spelling_related(an, bn):
+    if len(an) >= 3 and len(bn) >= 3:
+        if an.startswith(bn) or bn.startswith(an):
+            return True
+    if (
+        len(an) >= 6
+        and len(bn) >= 6
+        and an[0] == bn[0]
+        and not _digits_only_differ(an, bn)
+        and _one_typo(an, bn)
+    ):
+        return True
+    return (
+        len(an) >= 5
+        and len(bn) >= 5
+        and an[0] == bn[0]
+        and difflib.SequenceMatcher(None, an, bn).ratio() >= 0.75
+    )
 
 
 # ---------- composite host helpers ----------
